@@ -429,5 +429,49 @@ def test_whole_figure_merging_cropping_and_interleaved_prompt(tmp_path):
     assert '[ATTACHED_IMAGE: figures/b1_p1.jpg' in audit_txt and 'data:image/jpeg;base64,' not in audit_txt
 
 
+def test_single_column_order_repair_and_cross_page_diff_guards(tmp_path):
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+    from app.pdf_repair import repair_blocks_with_pdf
+    from app.reports import FONT
+
+    # 1) 单栏页内上下坐标明显颠倒（图 4-6 在底却排在图 4-5 前面）应按从上到下校正顺序。
+    raw = [
+        {'type': 'chart', 'img_path': 'images/f6.jpg', 'chart_caption': ['图 4-6 运移过程'], 'bbox': [213, 548, 779, 848], 'page_idx': 0},
+        {'type': 'chart', 'img_path': 'images/f5.jpg', 'chart_caption': ['图 4-5 压力分布'], 'bbox': [260, 101, 727, 348], 'page_idx': 0},
+        {'type': 'text', 'text': '由上图可知，压力从入口到出口不断减小，下图 4-6 展示了运移过程。', 'bbox': [144, 417, 852, 531], 'page_idx': 0},
+    ]
+    ordered = mineru.normalize_blocks(raw)
+    assert [b['text'][:5] for b in ordered] == ['图 4-5', '由上图可知', '图 4-6']
+
+    # 2) 跨页段落：前半截在 p1 丢了段首“（4）”，后半截在 p2 更长且 p2 顶部含孤立页码“52”；
+    #    应成功补回 p1 的“（4）”，且绝不把 p2 孤立页码“52”的尾巴“2”拼进“图 3-15”。
+    pdf_path = tmp_path / 'cross_page.pdf'
+    c = canvas.Canvas(str(pdf_path), pagesize=A4)
+    c.setFont(FONT, 11)
+    c.drawString(50, 760, '（3）前文已完成正向水头启门过程分析并得出明确结论。')
+    c.drawString(50, 730, '（4）非恒定流动水闭门水流作用力矩的主要影响因素包括水头方向。')
+    c.drawString(50, 700, '相比之下，降水与太阳辐射的空间变化更具区域集聚特征。从图 3-15')
+    c.showPage()
+    c.setFont(FONT, 11)
+    c.drawString(50, 780, '52')
+    c.drawString(50, 750, '的空间分布来看，生长季降水正斜率覆盖面积比例显著增加，并在多流域表现出明显差异。')
+    c.drawString(50, 720, '此外在后续验证阶段中，闸室流速与淹没水深共同决定了力矩峰值演化规律，')
+    c.drawString(50, 690, '且不同开度下动水闭门力矩峰值呈现清晰的非线性变化趋势，可用于工程校核。')
+    c.showPage()
+    c.save()
+
+    blocks = [
+        {'id': 'b1', 'type': 'text', 'page': 1, 'bbox': None,
+         'text': '（ ）非恒定流动水闭门水流作用力矩的主要影响因素包括水头方向。此外在后续验证阶段中，闸室流速与淹没水深共同决定了力矩峰值演化规律，且不同开度下动水闭门力矩峰值呈现清晰的非线性变化趋势，可用于工程校核。'},
+        {'id': 'b2', 'type': 'text', 'page': 1, 'bbox': None,
+         'text': '相比之下，降水与太阳辐射的空间变化更具区域集聚特征。从图 3-15 的空间分布来看，生长季降水正斜率覆盖面积比例显著增加，并在多流域表现出明显差异。'},
+    ]
+    repaired, _ = repair_blocks_with_pdf(blocks, pdf_path)
+    assert repaired[0]['text'].startswith('（4）非恒定流动水闭门')
+    assert '图 3-15 ' in repaired[1]['text'] and '图 3-152' not in repaired[1]['text']
+
+
+
 
 

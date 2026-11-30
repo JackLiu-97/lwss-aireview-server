@@ -138,6 +138,19 @@ class _PageIndex:
         after_empty = after_slice.strip() == ''
         return before_empty and after_empty
 
+    def is_part_of_standalone_page_number(self, c_start: int, c_end: int) -> bool:
+        """判断 [c_start, c_end) 是否属于某行孤立页码（含截出其中一位数字的情况，如从孤立行 '52' 截出 '2'）。"""
+        if c_start >= c_end or c_start < 0 or c_end > len(self.positions):
+            return False
+        if not self.compact[c_start:c_end].isdigit():
+            return False
+        s, e = c_start, c_end
+        while s > 0 and self.positions[s] == self.positions[s - 1] + 1 and self.compact[s - 1].isdigit():
+            s -= 1
+        while e < len(self.positions) and self.positions[e] == self.positions[e - 1] + 1 and self.compact[e].isdigit():
+            e += 1
+        return (e - s) <= 4 and self.is_standalone_line(s, e)
+
 
 class _TextView:
     """MinerU 文本的归一化对齐视图：自动跳过公式/HTML/标题前缀，保留原字符下标映射。"""
@@ -327,6 +340,9 @@ def _is_valid_insert(
         # 即便有空白，也拒绝把孤立页码行填进普通句子中。
         if re.fullmatch(r'\d{1,4}', compact_fill) and char_before not in '图表式第共约达为于至到（(':
             return None
+    elif page_idx.is_part_of_standalone_page_number(p_j1, p_j2):
+        # 绝不从独占一行的页码中截取部分数字拼入正文（如跨页时把页码“52”的“2”拼成“图 3-152”）。
+        return None
 
     # 有效信息校验：
     # 1) 含数字（覆盖编号 2-1/3-11、数值 1.85 ml/min、整数 10/12960、范围 0%、5# 和 6#、表 6.2）
@@ -471,28 +487,33 @@ def _extract_edits_from_window(
     page_idx: _PageIndex,
     w_start: int,
     w_end: int,
-) -> Tuple[int, int, List[Tuple[int, int, str, Dict[str, Any]]]]:
-    """对单个候选窗口做 SequenceMatcher 对齐，返回 (匹配字数, 最后匹配位置, 建议编辑列表)。"""
+) -> Tuple[int, int, int, List[Tuple[int, int, str, Dict[str, Any]]]]:
+    """对单个候选窗口做 SequenceMatcher 对齐，返回 (匹配字数, 首个匹配位置, 最后匹配位置, 建议编辑列表)。"""
     a_norm = view.norm
     win_p_norm = page_idx.norm[w_start:w_end]
     sm = difflib.SequenceMatcher(None, a_norm, win_p_norm, autojunk=False)
     opcodes = sm.get_opcodes()
 
     matched_chars = 0
+    first_matched_i = len(a_norm)
     last_matched_i = 0
     for tag, i1, i2, _, _ in opcodes:
         if tag == 'equal':
-            matched_chars += (i2 - i1)
-            last_matched_i = max(last_matched_i, i2)
+            seg_len = i2 - i1
+            matched_chars += seg_len
+            # 仅用 >=4 字的连续锚点界定跨页起止位置，避免未匹配前/后半截里的单个巧合字（如“的”“。”）拉偏切分点。
+            if seg_len >= 4:
+                first_matched_i = min(first_matched_i, i1)
+                last_matched_i = max(last_matched_i, i2)
 
     min_match = min(6, len(a_norm))
     if matched_chars < min_match:
-        return matched_chars, last_matched_i, []
+        return matched_chars, first_matched_i, last_matched_i, []
 
     # 对短文本要求更高比例匹配，长跨页段落放宽至已匹配子段即可。
     coverage = matched_chars / max(1, len(a_norm))
     if coverage < 0.55 and matched_chars < 15:
-        return matched_chars, last_matched_i, []
+        return matched_chars, first_matched_i, last_matched_i, []
 
     edits: List[Tuple[int, int, str, Dict[str, Any]]] = []
     text = view.raw
@@ -578,33 +599,33 @@ def _extract_edits_from_window(
             if rule:
                 edits.append((tok_raw_s, tok_raw_e, new_tok, {'rule': rule, 'from': old_tok, 'to': new_tok}))
 
-    return matched_chars, last_matched_i, edits
+    return matched_chars, first_matched_i, last_matched_i, edits
 
 
 def _align_against_page(
     view: _TextView,
     page_idx: _PageIndex,
-) -> Tuple[int, int, List[Tuple[int, int, str, Dict[str, Any]]]]:
+) -> Tuple[int, int, int, List[Tuple[int, int, str, Dict[str, Any]]]]:
     """在单页内定位候选窗口并提取一致、无歧义的编辑列表。"""
     windows = _find_candidate_windows(view.norm, page_idx.norm)
     if not windows:
-        return 0, 0, []
+        return 0, len(view.norm), 0, []
 
     results = [_extract_edits_from_window(view, page_idx, ws, we) for ws, we in windows]
     best_match = max(r[0] for r in results)
     if best_match == 0:
-        return 0, 0, []
+        return 0, len(view.norm), 0, []
 
     tied = [r for r in results if r[0] == best_match]
     if len(tied) == 1:
         return tied[0]
 
     # 多处同分候选窗口时，只采纳所有候选窗口完全一致的编辑，有歧义则放弃。
-    common_keys = set((s, e, rep) for s, e, rep, _ in tied[0][2])
-    for _, _, ed_list in tied[1:]:
+    common_keys = set((s, e, rep) for s, e, rep, _ in tied[0][3])
+    for _, _, _, ed_list in tied[1:]:
         common_keys &= set((s, e, rep) for s, e, rep, _ in ed_list)
-    agreed_edits = [ed for ed in tied[0][2] if (ed[0], ed[1], ed[2]) in common_keys]
-    return best_match, tied[0][1], agreed_edits
+    agreed_edits = [ed for ed in tied[0][3] if (ed[0], ed[1], ed[2]) in common_keys]
+    return best_match, tied[0][1], tied[0][2], agreed_edits
 
 
 def _apply_edits(
@@ -638,7 +659,7 @@ def _repair_segment_by_diff(
     bid: str,
     allow_cross_page: bool = True,
 ) -> str:
-    """用局部 Diff 对齐修复一段纯文本（自动跳过公式/HTML，支持跨页段落续接）。"""
+    """用局部 Diff 对齐修复一段纯文本（自动跳过公式/HTML，支持跨页长段落前后半截双向续接）。"""
     view = _TextView(text)
     if len(view.norm) < 4:
         return text
@@ -646,32 +667,33 @@ def _repair_segment_by_diff(
     # 优先比对当前页；若匹配度偏低（如 MinerU 页码偏差或跨页），再尝试相邻页选最佳。
     best_page = page
     best_matched = 0
+    best_first_i = len(view.norm)
     best_last_i = 0
     best_edits: List[Tuple[int, int, str, Dict[str, Any]]] = []
 
     cur_idx = pages.get(page)
     if cur_idx is not None:
-        best_matched, best_last_i, best_edits = _align_against_page(view, cur_idx)
+        best_matched, best_first_i, best_last_i, best_edits = _align_against_page(view, cur_idx)
 
     if best_matched / max(1, len(view.norm)) < 0.55:
         for alt_page in (page + 1, page - 1):
             alt_idx = pages.get(alt_page)
             if alt_idx is None:
                 continue
-            m_chars, last_i, edits = _align_against_page(view, alt_idx)
+            m_chars, first_i, last_i, edits = _align_against_page(view, alt_idx)
             if m_chars > best_matched:
-                best_page, best_matched, best_last_i, best_edits = alt_page, m_chars, last_i, edits
+                best_page, best_matched, best_first_i, best_last_i, best_edits = alt_page, m_chars, first_i, last_i, edits
 
     if best_matched == 0:
         return text
 
-    # 若当前页仅匹配了跨页长段落的前半截，且后半截仍有 >=15 字未匹配，继续用下一页补后半截。
+    # 跨页续接 1：主匹配落在当前页、但后半截仍有 >=6 字未匹配 → 交给下一页补后半截。
     unmatched_tail_len = len(view.norm) - best_last_i
     if (
         allow_cross_page
         and best_page == page
         and best_matched >= 15
-        and unmatched_tail_len >= 15
+        and unmatched_tail_len >= 6
         and (page + 1) in pages
         and best_last_i > 0
     ):
@@ -679,6 +701,21 @@ def _repair_segment_by_diff(
         head_edits = [ed for ed in best_edits if ed[1] <= cut_raw]
         head_fixed = _apply_edits(text[:cut_raw], head_edits, repairs, bid, best_page)
         tail_fixed = _repair_segment_by_diff(text[cut_raw:], page + 1, pages, repairs, bid, allow_cross_page=False)
+        return head_fixed + tail_fixed
+
+    # 跨页续接 2：主匹配落在下一页（后半截更长）、但前半截仍有 >=6 字未匹配 → 交给当前页补前半截。
+    if (
+        allow_cross_page
+        and best_page == page + 1
+        and best_matched >= 15
+        and best_first_i >= 6
+        and page in pages
+        and best_first_i < len(view.positions)
+    ):
+        cut_raw = view.positions[best_first_i]
+        tail_edits = [(s - cut_raw, e - cut_raw, rep, meta) for s, e, rep, meta in best_edits if s >= cut_raw]
+        head_fixed = _repair_segment_by_diff(text[:cut_raw], page, pages, repairs, bid, allow_cross_page=False)
+        tail_fixed = _apply_edits(text[cut_raw:], tail_edits, repairs, bid, best_page)
         return head_fixed + tail_fixed
 
     return _apply_edits(text, best_edits, repairs, bid, best_page)

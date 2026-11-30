@@ -159,23 +159,65 @@ def _valid_bbox(box: Any) -> Optional[List[float]]:
     return box if ok else None
 
 
-def normalize_blocks(raw: Any) -> List[Dict[str, Any]]:
-    """把 MinerU 的 content_list 转成清洗后的评审文本块。
+def _is_two_column_prose_page(entries: List[tuple]) -> bool:
+    """判断本页是否存在双栏正文（两段 text 在垂直方向重叠且分居左右半页）。"""
+    text_boxes = [bb for _, _, bb, x in entries if (x.get('type') or 'text') == 'text' and bb]
+    for i in range(len(text_boxes)):
+        ax0, ay0, ax1, ay1 = text_boxes[i]
+        for j in range(i + 1, len(text_boxes)):
+            bx0, by0, bx1, by1 = text_boxes[j]
+            v_overlap = min(ay1, by1) - max(ay0, by0)
+            if v_overlap > 25 and ((ax1 <= 520 and bx0 >= 480) or (bx1 <= 520 and ax0 >= 480)):
+                return True
+    return False
 
-    增强处理：
-    - 过滤页眉、页脚、页码（SKIP_TYPES），防止截断跨页句子和跨页表格；
-    - 补齐 code_body/code_caption（伪代码/算法框）、image_footnote、chart_footnote、list_items；
-    - 按 text_level 给标题补齐 # / ## 层级前缀；
-    - 合并跨页续表，并规整三线表居中空列与内嵌图片占位；
-    - 无文字的 image/chart（含 img_path）不再静默删除，合并生成简洁图片占位，避免误判缺图；
-    - 全部过滤合并后再统一连续编号 b1, b2, ...，消除跳号空洞。
-    字段说明：https://opendatalab.github.io/MinerU/reference/output_files/
-    """
-    if not isinstance(raw, list) or any(not isinstance(x, dict) for x in raw):
-        raise ParseError('MinerU content_list 结构不是受支持的扁平文本块数组')
 
-    items: List[Dict[str, Any]] = []
-    for x in raw:
+def _reorder_single_column_page(entries: List[tuple]) -> List[tuple]:
+    """校正单栏页面内 MinerU 偶发的上下阅读顺序颠倒（如把页底图 4-6 排到页顶图 4-5 前面）。"""
+    if len(entries) < 2 or any(bb is None for _, _, bb, _ in entries):
+        return entries
+    if _is_two_column_prose_page(entries):
+        return entries
+
+    # 仅在确实出现明显纵向颠倒（靠前块起点严格位于靠后块终点下方，且水平交叠或宽块）时重排，其余页保持原序。
+    has_inversion = False
+    for i in range(len(entries)):
+        ax0, ay0, ax1, _ = entries[i][2]
+        for j in range(i + 1, len(entries)):
+            bx0, _, bx1, by1 = entries[j][2]
+            if ay0 > by1 + 15:
+                h_overlap = min(ax1, bx1) - max(ax0, bx0)
+                if h_overlap > 40 or (ax1 - ax0) > 420 or (bx1 - bx0) > 420:
+                    has_inversion = True
+                    break
+        if has_inversion:
+            break
+    if not has_inversion:
+        return entries
+
+    # 按垂直重叠分带（从上到下），同一水平带内按左到右、上到下稳定排序。
+    by_top = sorted(entries, key=lambda e: (e[2][1], e[2][0], e[0]))
+    bands: List[List[tuple]] = []
+    band_bottom = -1.0
+    for item in by_top:
+        y0, y1 = item[2][1], item[2][3]
+        if bands and y0 < band_bottom - 15:
+            bands[-1].append(item)
+            band_bottom = max(band_bottom, y1)
+        else:
+            bands.append([item])
+            band_bottom = y1
+    reordered: List[tuple] = []
+    for band in bands:
+        band.sort(key=lambda e: (e[2][0], e[2][1], e[0]))
+        reordered.extend(band)
+    return reordered
+
+
+def _prepare_ordered_raw(raw: List[Dict[str, Any]]) -> List[tuple]:
+    """校验页码、过滤页眉/页脚/页码，并按页校正单栏页面的上下顺序颠倒。"""
+    filtered: List[tuple] = []
+    for idx, x in enumerate(raw):
         page_idx = x.get('page_idx', x.get('page_number', 0))
         if isinstance(page_idx, bool) or not isinstance(page_idx, (int, float)) or float(page_idx) != int(page_idx) or page_idx < 0:
             raise ParseError('MinerU 返回了无效页码')
@@ -183,8 +225,39 @@ def normalize_blocks(raw: Any) -> List[Dict[str, Any]]:
         btype = x.get('type') or 'text'
         if btype in SKIP_TYPES:
             continue
-
         bbox = _valid_bbox(x.get('bbox') or x.get('box'))
+        filtered.append((idx, page, bbox, x))
+
+    out: List[tuple] = []
+    i = 0
+    while i < len(filtered):
+        pg = filtered[i][1]
+        j = i + 1
+        while j < len(filtered) and filtered[j][1] == pg:
+            j += 1
+        out.extend(_reorder_single_column_page(filtered[i:j]))
+        i = j
+    return out
+
+
+def normalize_blocks(raw: Any) -> List[Dict[str, Any]]:
+    """把 MinerU 的 content_list 转成清洗后的评审文本块。
+
+    增强处理：
+    - 过滤页眉、页脚、页码（SKIP_TYPES），并校正单栏页面内偶发的上下阅读顺序颠倒；
+    - 补齐 code_body/code_caption（伪代码/算法框）、image_footnote、chart_footnote、list_items；
+    - 按 text_level 给标题补齐 # / ## 层级前缀；
+    - 合并跨页续表，并规整三线表居中空列与内嵌图片占位；
+    - 同页连续子图按原排版合并为整图块，保留并集 bbox；
+    - 全部过滤合并后再统一连续编号 b1, b2, ...，消除跳号空洞。
+    字段说明：https://opendatalab.github.io/MinerU/reference/output_files/
+    """
+    if not isinstance(raw, list) or any(not isinstance(x, dict) for x in raw):
+        raise ParseError('MinerU content_list 结构不是受支持的扁平文本块数组')
+
+    items: List[Dict[str, Any]] = []
+    for _, page, bbox, x in _prepare_ordered_raw(raw):
+        btype = x.get('type') or 'text'
 
         # 提取主体文本与图注/表注/算法题注/脚注。
         if btype == 'code':
