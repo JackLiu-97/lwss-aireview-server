@@ -717,7 +717,8 @@ def _repair_table_block(text: str, page: int, pages: Dict[int, _PageIndex], repa
             def _fix_cell(m: re.Match) -> str:
                 open_tag, inner, close_tag = m.group(1), m.group(2), m.group(3)
                 cell_view = _TextView(inner)
-                if len(cell_view.norm) >= 6:
+                # 仅对含连续中文叙述的长单元格做 Diff，避免纯数值单元格错配相邻列。
+                if len(cell_view.norm) >= 6 and sum(1 for c in cell_view.norm if _is_cjk(c)) >= 4:
                     fixed = _repair_segment_by_diff(inner, page, pages, repairs, bid, allow_cross_page=False)
                 else:
                     fixed = _repair_isolated_acronym(inner, page, pages, repairs, bid)

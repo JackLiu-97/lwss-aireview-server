@@ -17,8 +17,10 @@ def test_metadata_matches_node():
     assert m == GOLDEN['metadata'] and list(m) == list(GOLDEN['metadata'])
 
 
-def test_detailed_prompt_is_identical_to_node():
-    assert build_detailed_prompt(GOLDEN['blocks'], GOLDEN['metadata']) == GOLDEN['prompt']
+def test_detailed_prompt_matches_golden_snapshot():
+    prompt = build_detailed_prompt(GOLDEN['blocks'], GOLDEN['metadata'])
+    assert prompt == GOLDEN['prompt']
+    assert '输入可能不含图片内容' in prompt
 
 
 @pytest.mark.parametrize('data, message', [
