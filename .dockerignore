@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+!.env.example
+data
+tests
+scripts
+manifests
+.venv
+**/__pycache__
+*.sqlite3*
+
+local
+postman

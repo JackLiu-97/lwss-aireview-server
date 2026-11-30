@@ -1,0 +1,74 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lwss-aireview-server-dev-deployment
+  namespace: dev
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      run: lwss-aireview-server-dev
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        run: lwss-aireview-server-dev
+        mseNamespace: default
+        msePilotCreateAppName: "lwss-aireview-server-dev-deployment"
+        mse.lossless.enable: 'true'
+        mse.lossless.delayTime: '30'
+        mse.lossless.warmupTime: '60'
+        mse.lossless.notice: 'false'
+        armsPilotAutoEnable: "on"
+        armsPilotCreateAppName: "lwss-aireview-server-dev-deployment"
+        one-agent.jdk.version: "OpenJDK17"
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - env:
+            - name: aliyun_logs_lwss-aireview-server-dev-stdout
+              value: /log/log_info.log
+          name: lwss-aireview-server-dev
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          lifecycle:
+            preStop:
+              exec:
+                command: [ "/bin/sh","-c","sleep 15" ]
+          resources:
+            requests:
+              cpu: "512m"
+              memory: "1024Mi"
+            limits:
+              cpu: "512m"
+              memory: "1024Mi"
+          startupProbe: # 长启动保护
+            httpGet:
+              path: /actuator/health
+              port: 8080
+            failureThreshold: 30      # 最多容忍 30 次探测
+            periodSeconds: 5          # 5 s 一次，总超时 150 s
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8080
+            initialDelaySeconds: 0    # startupProbe 已保证启动完成
+            periodSeconds: 5          # 5 s 间隔
+            timeoutSeconds: 2
+            successThreshold: 1
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8080
+            initialDelaySeconds: 0
+            periodSeconds: 10         # 存活探针可更稀疏
+            timeoutSeconds: 2
+            failureThreshold: 3
+      restartPolicy: Always

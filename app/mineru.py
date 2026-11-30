@@ -1,0 +1,184 @@
+"""MinerU 云端解析：PDF → Markdown + 带页码坐标的文本块（移植自原项目 src/parser.mjs）。
+
+解析流程（MinerU v4 批量接口）：
+1. 申请上传地址（file-urls/batch），得到 batch_id 和上传 URL；
+2. 把 PDF PUT 到上传 URL，MinerU 自动开始解析；
+3. 轮询 extract-results/batch/{batch_id} 查看进度（已解析页数），直到 done 或 failed；
+4. 下载结果压缩包，解压，取出 Markdown 和 content_list.json（带页码与坐标的内容块）。
+
+结果写入数据目录 parses/<PDF 的 sha256>/：
+  mineru.zip      MinerU 原始压缩包
+  mineru/         解压内容（Markdown、图片、content_list.json 等）
+  paper.md        论文 Markdown（从解压内容中复制出来，方便直接取用）
+  blocks.json     评审使用的文本块（id、类型、文本、页码、坐标）
+相同 PDF 只解析一次，后续任务直接复用。
+"""
+import asyncio
+import json
+import shutil
+import zipfile
+from pathlib import Path
+from typing import Any, Callable, Dict, List
+
+import httpx
+
+from .config import settings
+
+# 进度回调：progress(说明文字, 解析阶段内的完成比例 0–1)。
+Progress = Callable[[str, float], None]
+
+
+class ParseError(RuntimeError):
+    """解析失败。transient=True 表示临时故障（网络错误、5xx、超时），可以重试。"""
+
+    def __init__(self, message: str, transient: bool = False):
+        super().__init__(message)
+        self.transient = transient
+
+
+def _to_text(value) -> str:
+    """把 MinerU 字段（可能是字符串或字符串数组）统一转成文本。"""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return '\n'.join(t for t in map(_to_text, value) if t)
+    return ''
+
+
+def normalize_blocks(raw: Any) -> List[Dict[str, Any]]:
+    """把 MinerU 的 content_list 转成评审用的文本块。
+
+    每个块：id（b1、b2…，按原始顺序编号，模型引用证据时用）、type、text、page（从 1 开始）、bbox（坐标，无效时为 null）。
+    正文、表格、图注、表注等字段合并为 text；没有文字的块（如纯图片）被丢弃。
+    字段说明：https://opendatalab.github.io/MinerU/reference/output_files/
+    """
+    if not isinstance(raw, list) or any(not isinstance(x, dict) for x in raw):
+        raise ParseError('MinerU content_list 结构不是受支持的扁平文本块数组')
+    blocks = []
+    for i, x in enumerate(raw):
+        text = '\n'.join(t for t in [
+            _to_text(x.get('text') or x.get('content') or x.get('html') or x.get('table_body')),
+            _to_text(x.get('image_caption')), _to_text(x.get('table_caption')),
+            _to_text(x.get('table_footnote')), _to_text(x.get('chart_caption')),
+        ] if t)
+        # MinerU 的页码从 0 开始，这里转成从 1 开始。
+        page_idx = x.get('page_idx', x.get('page_number', 0))
+        if isinstance(page_idx, bool) or not isinstance(page_idx, (int, float)) or float(page_idx) != int(page_idx) or page_idx < 0:
+            raise ParseError('MinerU 返回了无效页码')
+        # 坐标必须是 [x0, y0, x1, y1] 且 x1≥x0、y1≥y0，否则置空。
+        box = x.get('bbox') or x.get('box')
+        valid_box = (isinstance(box, list) and len(box) == 4 and all(isinstance(n, (int, float)) and not isinstance(n, bool) for n in box)
+                     and box[2] >= box[0] and box[3] >= box[1])
+        if text.strip():
+            blocks.append({'id': f'b{i + 1}', 'type': x.get('type') or 'text', 'text': text, 'page': int(page_idx) + 1, 'bbox': box if valid_box else None})
+    return blocks
+
+
+def load_cached(target: Path):
+    """读取已有的解析结果；blocks.json 存在说明这份解析是完整的。没有则返回 None。"""
+    blocks_file = target / 'blocks.json'
+    if blocks_file.exists():
+        return {'blocks': json.loads(blocks_file.read_text(encoding='utf-8')), 'markdown_path': str(target / 'paper.md') if (target / 'paper.md').exists() else None}
+    return None
+
+
+async def _checked(client: httpx.AsyncClient, label: str, method: str, url: str, **kwargs) -> httpx.Response:
+    """发请求并统一处理错误：网络错误与 408/429/5xx 标记为临时故障（可重试）。"""
+    try:
+        r = await client.request(method, url, **kwargs)
+    except httpx.TransportError as e:
+        raise ParseError(f'{label}：{e.__class__.__name__}', transient=True) from e
+    if r.status_code >= 400:
+        raise ParseError(f'{label}：HTTP {r.status_code}', transient=r.status_code in (408, 429, 500, 502, 503, 504))
+    return r
+
+
+async def parse_pdf(pdf: Path, target: Path, progress: Progress) -> Dict[str, Any]:
+    """调用 MinerU 解析 PDF，结果写入 target 目录，返回 {'blocks': 文本块, 'markdown_path': Markdown 路径}。"""
+    if not settings.mineru_token:
+        raise ParseError('MINERU_TOKEN 未配置')
+    target.mkdir(parents=True, exist_ok=True)
+    base = settings.mineru_api_base.rstrip('/')
+    auth = {'Authorization': f'Bearer {settings.mineru_token}'}
+    loop = asyncio.get_running_loop()
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=30)) as client:
+        # 1. 申请上传地址。data_id 用 PDF 的哈希（目录名），便于在 MinerU 后台对应。
+        progress('正在申请解析服务上传地址', 0.02)
+        r = await _checked(client, 'MinerU 申请上传地址失败', 'POST', f'{base}/file-urls/batch', headers=auth,
+                           json={'files': [{'name': pdf.name, 'data_id': target.name[:64]}], 'model_version': settings.mineru_model_version})
+        payload = r.json()
+        data = payload.get('data') or {}
+        if not data.get('batch_id') or not data.get('file_urls'):
+            raise ParseError('MinerU 返回缺少 batch_id 或上传地址：' + str(payload.get('msg') or '')[:200])
+
+        # 2. 上传 PDF。上传完成后 MinerU 会自动开始解析。
+        progress('正在上传论文 PDF 到解析服务', 0.06)
+        await _checked(client, 'MinerU 上传 PDF 失败', 'PUT', data['file_urls'][0], content=pdf.read_bytes())
+
+        # 3. 轮询解析进度，直到完成、失败或超时。
+        deadline = loop.time() + settings.mineru_timeout_seconds
+        result = None
+        while loop.time() < deadline:
+            await asyncio.sleep(settings.mineru_poll_seconds)
+            q = await _checked(client, 'MinerU 查询失败', 'GET', f"{base}/extract-results/batch/{data['batch_id']}", headers=auth)
+            result = ((q.json().get('data') or {}).get('extract_result') or [None])[0]
+            state = (result or {}).get('state')
+            if state == 'done':
+                break
+            if state == 'failed':
+                raise ParseError('MinerU 解析失败：' + str(result.get('err_msg') or 'unknown'))
+            # MinerU 状态：waiting-file 等待文件 / pending 排队 / running 解析中（带页数进度）/ converting 转换结果。
+            # 解析阶段内的进度比例：排队 10%，解析中 15%–85%（按页数），转换 86%，下载 90%，整理 95%。
+            ep = (result or {}).get('extract_progress') or {}
+            done, total = int(ep.get('extracted_pages') or 0), int(ep.get('total_pages') or 0)
+            if state == 'running' and total > 0:
+                done = min(done, total)
+                progress(f'MinerU 正在解析：已完成 {done} / {total} 页', 0.15 + 0.7 * done / total)
+            elif state == 'running':
+                progress('MinerU 正在解析论文', 0.2)
+            elif state == 'converting':
+                progress('MinerU 正在转换解析结果', 0.86)
+            else:
+                progress('论文已上传，等待解析服务排队', 0.1)
+        if not result or result.get('state') != 'done' or not result.get('full_zip_url'):
+            raise ParseError('MinerU 解析超时', transient=True)
+
+        # 4. 下载结果压缩包。
+        progress('正在下载解析结果', 0.9)
+        z = await _checked(client, 'MinerU 结果下载失败', 'GET', result['full_zip_url'], timeout=300)
+
+    progress('正在整理 Markdown 与文本块', 0.95)
+    # 解压与读写文件是同步操作，放到线程池里执行，不阻塞事件循环（心跳协程还要运行）。
+    return await asyncio.to_thread(_unpack, z.content, target)
+
+
+def _unpack(content: bytes, target: Path) -> Dict[str, Any]:
+    """保存并解压 MinerU 结果，生成 paper.md 与 blocks.json。"""
+    zip_path, unpack = target / 'mineru.zip', target / 'mineru'
+    zip_path.write_bytes(content)
+    if unpack.exists():
+        shutil.rmtree(unpack)  # 清掉上次失败留下的半成品
+    unpack.mkdir()
+    with zipfile.ZipFile(zip_path) as archive:
+        root = unpack.resolve()
+        for member in archive.infolist():
+            # 防止压缩包中带 ../ 的路径把文件写到解压目录之外。
+            if not (unpack / member.filename).resolve().is_relative_to(root):
+                raise ParseError('MinerU 结果包含非法路径')
+        archive.extractall(unpack)
+    files = sorted(p for p in unpack.rglob('*') if p.is_file())
+    content_list = next((p for p in files if p.name.endswith('_content_list.json') or p.name == 'content_list.json'), None)
+    markdown = next((p for p in files if p.suffix == '.md'), None)
+    if not content_list:
+        # Markdown 没有页码，不能作为可定位的证据来源，因此 content_list 是必需的。
+        raise ParseError('MinerU 未返回可定位的 content_list.json，不能把无页码 Markdown 冒充原文证据')
+    blocks = normalize_blocks(json.loads(content_list.read_text(encoding='utf-8')))
+    if not blocks:
+        raise ParseError('解析未得到可评审的文本块，请检查 PDF 是否为扫描件或已加密')
+    if markdown:
+        shutil.copyfile(markdown, target / 'paper.md')
+    # blocks.json 最后写入（先写临时文件再改名）：它存在就代表这份解析结果完整、可复用。
+    tmp = target / 'blocks.json.part'
+    tmp.write_text(json.dumps(blocks, ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp.replace(target / 'blocks.json')
+    return {'blocks': blocks, 'markdown_path': str(target / 'paper.md') if markdown else None}

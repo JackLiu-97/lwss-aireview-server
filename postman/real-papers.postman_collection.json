@@ -1,0 +1,270 @@
+{
+  "info": {
+    "name": "论文AI评审 - 本地真实论文测试",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "先启动本地8080 API和8765 PDF文件服务。每篇先提交，再查询状态/日志。重复提交会产生新任务和模型费用。vision和management封面无年月，2026-06仅作为测试假设。"
+  },
+  "variable": [
+    {
+      "type": "any",
+      "value": "http://127.0.0.1:8080",
+      "key": "base_url"
+    },
+    {
+      "type": "any",
+      "value": "http://127.0.0.1:8765",
+      "key": "paper_base_url"
+    },
+    {
+      "type": "any",
+      "value": "09bc38c6-8c0e-4090-9067-9167812465ab",
+      "key": "task_math"
+    },
+    {
+      "type": "any",
+      "value": "c6ae6851-84b1-46a7-8561-8ac23427dccd",
+      "key": "task_vision"
+    },
+    {
+      "type": "any",
+      "value": "24f9e9b9-97ee-48c5-883c-804411537007",
+      "key": "task_management"
+    }
+  ],
+  "item": [
+    {
+      "name": "变阶数次扩散方程的反问题研究",
+      "item": [
+        {
+          "name": "提交-math",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/reviews",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"paper_url\": \"{{paper_base_url}}/1DQOgHXRGAmiVDDbHz9c.pdf\",\n  \"metadata\": {\n    \"title\": \"变阶数次扩散方程的反问题研究\",\n    \"degree_level\": \"master\",\n    \"degree_category\": \"academic\",\n    \"discipline_category\": \"07\",\n    \"major\": \"数学\",\n    \"completion_month\": \"2026-01\"\n  },\n  \"model\": \"deepseek-flash\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"任务已接受\",()=>pm.response.to.have.status(202));",
+                  "if(pm.response.code===202) pm.collectionVariables.set(\"task_math\",pm.response.json().task_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "状态-math",
+          "request": {
+            "method": "GET",
+            "url": "{{base_url}}/api/reviews/{{task_math}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"状态查询成功\",()=>pm.response.to.have.status(200));",
+                  "pm.test(\"不返回完整结果\",()=>pm.expect(pm.response.json()).not.to.have.property(\"result\"));",
+                  "pm.test(\"PDF路径字段存在\",()=>pm.expect(pm.response.json()).to.have.property(\"report_path\"));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "日志-math",
+          "request": {
+            "method": "GET",
+            "url": "{{base_url}}/api/reviews/{{task_math}}/logs"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"日志查询成功\",()=>pm.response.to.have.status(200));",
+                  "pm.test(\"日志列表\",()=>pm.expect(pm.response.json().items).to.be.an(\"array\"));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "基于视觉感知的舱内热舒适实时检测方法研究",
+      "item": [
+        {
+          "name": "提交-vision",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/reviews",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"paper_url\": \"{{paper_base_url}}/irMe7FsvjmpTyMGah2iD.pdf\",\n  \"metadata\": {\n    \"title\": \"基于视觉感知的舱内热舒适实时检测方法研究\",\n    \"degree_level\": \"master\",\n    \"degree_category\": \"professional\",\n    \"discipline_category\": \"08\",\n    \"major\": \"电子信息\",\n    \"completion_month\": \"2026-06\"\n  },\n  \"model\": \"deepseek-flash\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"任务已接受\",()=>pm.response.to.have.status(202));",
+                  "if(pm.response.code===202) pm.collectionVariables.set(\"task_vision\",pm.response.json().task_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "状态-vision",
+          "request": {
+            "method": "GET",
+            "url": "{{base_url}}/api/reviews/{{task_vision}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"状态查询成功\",()=>pm.response.to.have.status(200));",
+                  "pm.test(\"不返回完整结果\",()=>pm.expect(pm.response.json()).not.to.have.property(\"result\"));",
+                  "pm.test(\"PDF路径字段存在\",()=>pm.expect(pm.response.json()).to.have.property(\"report_path\"));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "日志-vision",
+          "request": {
+            "method": "GET",
+            "url": "{{base_url}}/api/reviews/{{task_vision}}/logs"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"日志查询成功\",()=>pm.response.to.have.status(200));",
+                  "pm.test(\"日志列表\",()=>pm.expect(pm.response.json().items).to.be.an(\"array\"));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "某p集团投资效率优化策略研究",
+      "item": [
+        {
+          "name": "提交-management",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/reviews",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"paper_url\": \"{{paper_base_url}}/x69JGZJqJRMFBNGlIIbUu.pdf\",\n  \"metadata\": {\n    \"title\": \"某p集团投资效率优化策略研究\",\n    \"degree_level\": \"master\",\n    \"degree_category\": \"professional\",\n    \"discipline_category\": \"12\",\n    \"major\": \"工商管理\",\n    \"completion_month\": \"2026-06\"\n  },\n  \"model\": \"deepseek-flash\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"任务已接受\",()=>pm.response.to.have.status(202));",
+                  "if(pm.response.code===202) pm.collectionVariables.set(\"task_management\",pm.response.json().task_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "状态-management",
+          "request": {
+            "method": "GET",
+            "url": "{{base_url}}/api/reviews/{{task_management}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"状态查询成功\",()=>pm.response.to.have.status(200));",
+                  "pm.test(\"不返回完整结果\",()=>pm.expect(pm.response.json()).not.to.have.property(\"result\"));",
+                  "pm.test(\"PDF路径字段存在\",()=>pm.expect(pm.response.json()).to.have.property(\"report_path\"));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "日志-management",
+          "request": {
+            "method": "GET",
+            "url": "{{base_url}}/api/reviews/{{task_management}}/logs"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"日志查询成功\",()=>pm.response.to.have.status(200));",
+                  "pm.test(\"日志列表\",()=>pm.expect(pm.response.json().items).to.be.an(\"array\"));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
