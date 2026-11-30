@@ -65,6 +65,13 @@ class Settings(BaseSettings):
     # 输出上限。两个模型都是推理模型，思考过程的 token 也计入此上限，设得太小会导致输出被截断、任务失败。
     deepseek_output_tokens: int = 384000
 
+    # ==================== 视觉模型（可选，兼容 OpenAI 接口）====================
+    # 默认指向阿里云百炼 Qwen3-VL-Plus；留空 vlm_api_key 表示暂不启用图片理解/复核。
+    vlm_api_key: str = ''
+    vlm_base_url: str = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+    vlm_model: str = 'qwen3-vl-plus'
+    vlm_timeout_seconds: int = 120
+
     @property
     def db_path(self) -> Path:
         """实际使用的数据库路径。"""

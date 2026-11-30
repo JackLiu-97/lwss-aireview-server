@@ -274,3 +274,50 @@ def test_pdf_repair_restores_dropped_refs_values_greek_and_keeps_real_typos(tmp_
     assert '1,179.89' in repaired[6]['text'] and '2.345.67' in repaired[6]['text']
     assert len(logs) >= 7
 
+
+def test_pdf_repair_diff_handles_general_gaps_acronyms_formulas_and_guardrails(tmp_path):
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+    from app.pdf_repair import repair_blocks_with_pdf
+    from app.reports import FONT
+
+    pdf_path = tmp_path / 'diff_sample.pdf'
+    c = canvas.Canvas(str(pdf_path), pagesize=A4)
+    c.setFont(FONT, 11)
+    y = 780
+    for line in [
+        '根据式（3-11）可知，本实验共 10 组工况，采集样本总量为 12960 张。',
+        '当含盐量由 0% 增加至 2% 时，分形维数 Ds 由 1.25 增至 1.84。',
+        '本文采用 ECMWF 再分析气象数据驱动模型，该方法已被广泛应用1，并在工程中推广。',
+        '32',
+        '从表 6.2 可以看出，模型在验证集上具有较高稳定性。',
+    ]:
+        c.drawString(50, y, line)
+        y -= 28
+    c.showPage()
+    c.save()
+
+    blocks = [
+        {'id': 'b1', 'type': 'text', 'page': 1, 'bbox': None,
+         'text': '根据式（ ）可知，本实验共 组工况，采集样本总量为 张。'},
+        {'id': 'b2', 'type': 'text', 'page': 1, 'bbox': None,
+         'text': '当含盐量由 增加至 时，分形维数 $D_s$ 由 增至 。'},
+        {'id': 'b3', 'type': 'text', 'page': 1, 'bbox': None,
+         'text': '本文采用 ECMWE 再分析气象数据驱动模型，该方法已被广泛应用，并在工程中推广。'},
+        {'id': 'b4', 'type': 'text', 'page': 1, 'bbox': None,
+         'text': '从可以看出，模型在验证集上具有较高稳定性。'},
+        {'id': 'b5', 'type': 'table', 'page': 1, 'bbox': None,
+         'text': '<table><tr><td>ECMWE</td></tr></table>'},
+    ]
+    repaired, _ = repair_blocks_with_pdf(blocks, pdf_path)
+    assert repaired[0]['text'] == '根据式（3-11）可知，本实验共 10 组工况，采集样本总量为 12960 张。'
+    # 行内 LaTeX $D_s$ 保持完整，且其前后被吞掉的 4 处数值全部恢复。
+    assert '$D_s$' in repaired[1]['text']
+    assert '由 0% 增加至 2% 时' in repaired[1]['text'] and '由 1.25 增至 1.84。' in repaired[1]['text']
+    # 大写缩写 OCR 错字修正，同时不把无空格上标脚注数字“1”注入“广泛应用，”。
+    assert 'ECMWF' in repaired[2]['text'] and 'ECMWE' not in repaired[2]['text']
+    assert '广泛应用，并在' in repaired[2]['text']
+    assert '从表 6.2 可以看出' in repaired[3]['text']
+    assert '<td>ECMWF</td>' in repaired[4]['text']
+
+
