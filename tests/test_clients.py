@@ -321,3 +321,113 @@ def test_pdf_repair_diff_handles_general_gaps_acronyms_formulas_and_guardrails(t
     assert '<td>ECMWF</td>' in repaired[4]['text']
 
 
+def test_models_multimodal_images_and_pdf_render(monkeypatch, tmp_path):
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    monkeypatch.setattr(settings, 'deepseek_api_key', 'k-test')
+    monkeypatch.setattr(settings, 'deepseek_base_url', 'https://api.deepseek.com')
+    monkeypatch.setattr(settings, 'deepseek_flash_model', 'deepseek-flash')
+    monkeypatch.setattr(settings, 'deepseek_pro_model', 'deepseek-v4-pro')
+
+    # 生成 1 页测试 PDF 并验证渲染为合法 PNG 字节流。
+    pdf_path = tmp_path / 'one.pdf'
+    c = canvas.Canvas(str(pdf_path), pagesize=A4)
+    c.drawString(72, 720, 'Hello Vision')
+    c.showPage()
+    c.save()
+    png_bytes = models.render_pdf_page_png(pdf_path, 1, dpi=72)
+    assert png_bytes.startswith(b'\x89PNG\r\n\x1a\n')
+
+    # 校验 build_user_content：无图保持纯字符串；有图输出标准 OpenAI image_url 数组。
+    assert models.build_user_content('纯文本') == '纯文本'
+    parts = models.build_user_content(
+        '请看图',
+        [{'image': png_bytes, 'caption': '第1页截图', 'detail': 'low'}, 'https://example.com/chart.png'],
+    )
+    assert isinstance(parts, list) and parts[0] == {'type': 'text', 'text': '请看图'}
+    assert parts[1] == {'type': 'text', 'text': '第1页截图'}
+    assert parts[2]['type'] == 'image_url' and parts[2]['image_url']['url'].startswith('data:image/png;base64,')
+    assert parts[2]['image_url']['detail'] == 'low'
+    assert parts[3] == {'type': 'image_url', 'image_url': {'url': 'https://example.com/chart.png'}}
+
+    # deepseek-flash 支持传图且 json_mode=False 时不下发 response_format。
+    captured = {}
+
+    def handler(req):
+        captured['body'] = json.loads(req.content)
+        return httpx.Response(200, json={
+            'choices': [{'finish_reason': 'stop', 'message': {'content': '图里是测试文字'}}],
+            'usage': {'prompt_tokens': 120, 'completion_tokens': 15},
+        })
+
+    use_transport(monkeypatch, models, handler)
+    out = run(models.describe_images('描述此图', [png_bytes], image_detail='high'))
+    assert out == '图里是测试文字'
+    assert captured['body']['model'] == 'deepseek-flash'
+    assert 'response_format' not in captured['body']
+    msg_content = captured['body']['messages'][0]['content']
+    assert isinstance(msg_content, list) and msg_content[1]['type'] == 'image_url'
+    assert msg_content[1]['image_url']['detail'] == 'high'
+
+    # deepseek-v4-pro 不支持传图，应直接拒绝。
+    pro_cfg = models.model_config('deepseek-v4-pro')
+    with pytest.raises(models.ModelError, match='不支持图片输入'):
+        run(models.call_model('请看图', pro_cfg, images=[png_bytes], json_mode=False))
+
+
+def test_whole_figure_merging_cropping_and_interleaved_prompt(tmp_path):
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+    from app.figures import extract_whole_figures, prepare_block_figure_urls
+    from app.prompts import build_detailed_content, format_prompt_for_audit
+    from app.standards import validate_metadata
+    from datetime import datetime, timezone
+
+    raw = [
+        {'type': 'chart', 'img_path': 'images/a.jpg', 'chart_caption': ['(a) 工况1'], 'bbox': [100, 100, 480, 320], 'page_idx': 0},
+        {'type': 'chart', 'img_path': 'images/b.jpg', 'chart_caption': ['(b) 工况2', '图 3-1 两组工况对比'], 'bbox': [520, 100, 900, 320], 'page_idx': 0},
+        {'type': 'image', 'img_path': 'images/c.jpg', 'image_caption': ['图 3-2 另一独立图'], 'bbox': [100, 400, 900, 620], 'page_idx': 0},
+        {'type': 'table', 'table_caption': ['表 3.3 图片扩增'], 'table_body': '<table><tr><td>模态</td><td>原始</td><td>平移</td><td>旋转</td></tr><tr><td>声学</td><td></td><td></td><td></td></tr></table>', 'bbox': [100, 660, 900, 820], 'page_idx': 0},
+        {'type': 'table', 'table_caption': ['表 3.4 普通数字表'], 'table_body': '<table><tr><td>A</td><td>1.0</td></tr></table>', 'bbox': [100, 840, 900, 920], 'page_idx': 0},
+    ]
+    blocks = mineru.normalize_blocks(raw)
+    # 两个子图应合并为 b1（并集 bbox），独立图 3-2 保持为 b2，两张表为 b3/b4。
+    assert len(blocks) == 4
+    assert blocks[0]['id'] == 'b1' and blocks[0]['bbox'] == [100, 100, 900, 320]
+    assert '(a) 工况1' in blocks[0]['text'] and '图 3-1 两组工况对比' in blocks[0]['text']
+    assert blocks[1]['id'] == 'b2' and blocks[1]['bbox'] == [100, 400, 900, 620]
+
+    pdf_path = tmp_path / 'fig.pdf'
+    c = canvas.Canvas(str(pdf_path), pagesize=A4)
+    c.rect(60, 500, 470, 220)
+    c.rect(60, 260, 470, 180)
+    c.rect(60, 120, 470, 110)
+    c.showPage()
+    c.save()
+
+    parse_dir = tmp_path / 'parse'
+    parse_dir.mkdir()
+    blocks = extract_whole_figures(blocks, pdf_path, parse_dir, dpi=72)
+    # b1（合并图）、b2（独立图）、b3（空单元格图片表）均应生成整图，b4（普通完整表）不截。
+    assert blocks[0].get('figure_path') == 'figures/b1_p1.jpg'
+    assert blocks[1].get('figure_path') == 'figures/b2_p1.jpg'
+    assert blocks[2].get('figure_path') == 'figures/b3_p1.jpg'
+    assert 'figure_path' not in blocks[3]
+
+    urls = prepare_block_figure_urls(blocks, parse_dir, max_images=10, max_total_mb=5.0)
+    assert set(urls) == {'b1', 'b2', 'b3'}
+    meta = validate_metadata(
+        {'title': '测试', 'degree_level': 'master', 'degree_category': 'academic',
+         'discipline_category': '08', 'major': '力学', 'completion_month': '2026-06'},
+        'fig.pdf', datetime(2026, 11, 9, tzinfo=timezone.utc),
+    )
+    content = build_detailed_content(blocks, meta, urls)
+    assert isinstance(content, list)
+    assert sum(1 for p in content if p.get('type') == 'image_url') == 3
+    audit_txt = format_prompt_for_audit(content)
+    assert '[ATTACHED_IMAGE: figures/b1_p1.jpg' in audit_txt and 'data:image/jpeg;base64,' not in audit_txt
+
+
+
+

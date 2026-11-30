@@ -13,15 +13,16 @@ import json
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, List, Union
 
 from .config import settings
 from .db import Lost, Store, now
 from .download import download_pdf
+from .figures import prepare_block_figure_urls
 from .mineru import load_cached, parse_pdf
 from .models import ContextTooLarge, check_context, call_model, is_transient, safe_error
 from .progress import stage_progress
-from .prompts import build_detailed_prompt, build_synthesis_prompt
+from .prompts import build_detailed_content, build_detailed_prompt, build_synthesis_prompt, format_prompt_for_audit
 from .standards import STANDARD
 from .validation import ValidationFailed, validate_detailed, validate_synthesis
 
@@ -103,9 +104,16 @@ async def _with_retry(task: Task, label: str, fn: Callable):
             await asyncio.sleep(2 ** attempt * 2)
 
 
-async def _stage_call(task: Task, stage: str, label: str, prompt: str, validate: Callable[[Any], Any]):
+async def _stage_call(
+    task: Task,
+    stage: str,
+    label: str,
+    prompt: Union[str, List[Dict[str, Any]]],
+    validate: Callable[[Any], Any],
+):
     """调用一次模型并校验输出。
 
+    - 支持纯文本 prompt 或图文混排 content 数组；
     - 输出不是合法 JSON 或没通过结构校验：把错误原因和上次输出附在提示词后，让模型纠正一次；
     - 临时故障：退避重试；
     - 其他错误：直接抛出，任务失败。
@@ -113,11 +121,12 @@ async def _stage_call(task: Task, stage: str, label: str, prompt: str, validate:
     config = task.request['model_config']
     audit = task.dir / 'model'  # 审计目录：保存每次调用的提示词与原始输出
     audit.mkdir(parents=True, exist_ok=True)
-    current, corrected, transient_count = prompt, False, 0
+    current: Union[str, List[Dict[str, Any]]] = prompt
+    corrected, transient_count = False, 0
     while True:
         check_context(current, config)  # 论文过长、超出上下文预算时直接报错，不截断原文
         stem = audit / f'{stage}-{uuid.uuid4().hex[:8]}'
-        stem.with_suffix('.prompt.txt').write_text(current, encoding='utf-8')
+        stem.with_suffix('.prompt.txt').write_text(format_prompt_for_audit(current), encoding='utf-8')
         raw = ''
         try:
             raw = await call_model(current, config, on_usage=lambda u: task.add_usage(stage, u))
@@ -133,11 +142,15 @@ async def _stage_call(task: Task, stage: str, label: str, prompt: str, validate:
         except Exception as error:  # noqa: BLE001
             is_validation = isinstance(error, ValidationFailed) or getattr(error, 'validation', False)
             if is_validation and not corrected:
-                # 只纠错一次：提示词 = 原提示词 + 校验错误 + 上次输出。
+                # 只纠错一次：提示词 = 原提示词 + 校验错误 + 上次输出（图文模式下追加尾部文本块，保持前缀缓存命中）。
                 corrected = True
                 task.store.log(task.id, f'{label}输出未通过校验（{safe_error(error)}），正在让模型纠正', 'warning')
-                current = (prompt + '\n\n上一次输出未通过校验：' + safe_error(error)
-                           + '\n请完整重新输出，修正结构和引用，不改变原有证据规则。上一次输出仅用于纠错：\n' + raw)
+                correction_text = ('\n\n上一次输出未通过校验：' + safe_error(error)
+                                   + '\n请完整重新输出，修正结构和引用，不改变原有证据规则。上一次输出仅用于纠错：\n' + raw)
+                if isinstance(prompt, list):
+                    current = [*prompt, {'type': 'text', 'text': correction_text}]
+                else:
+                    current = prompt + correction_text
                 continue
             if is_transient(error) and transient_count < settings.transient_retries:
                 transient_count += 1
@@ -190,20 +203,41 @@ async def _prepare_paper(task: Task) -> Dict[str, Any]:
 async def run(task: Task) -> None:
     """按阶段执行整个评审流程，成功后把结果写入数据库和任务目录。"""
     metadata = task.request['metadata']
+    config = task.request['model_config']
     paper = await _prepare_paper(task)
     blocks = paper['blocks']
+    parse_path = Path(paper['parse_dir']) if paper.get('parse_dir') else (Path(task.checkpoint['parse_dir']) if task.checkpoint.get('parse_dir') else None)
 
     # 第三步：六维度详细评审（含专项审查）。检查点里已有结果则跳过。
     detailed = task.checkpoint.get('detailed')
+    attached_figures = task.checkpoint.get('attached_figures', 0)
     if not detailed:
-        task.stage('reviewing', '模型正在进行六维度详细评审')
-        prompt = build_detailed_prompt(blocks, metadata)
+        figure_urls: Dict[str, Dict[str, Any]] = {}
+        if settings.review_enable_images and config.get('supports_vision') and parse_path:
+            figure_urls = await asyncio.to_thread(
+                prepare_block_figure_urls,
+                blocks,
+                parse_path,
+                max_images=settings.review_max_images,
+                max_total_mb=settings.review_max_images_mb,
+            )
+            attached_figures = len(figure_urls)
+            if attached_figures:
+                total_mb = sum(v['bytes'] for v in figure_urls.values()) / (1024 * 1024)
+                task.store.log(task.id, f'已载入 {attached_figures} 张原排版整图（Base64 约 {total_mb:.1f} MB），启用图文混排评审', 'info')
+        task.stage('reviewing', '模型正在进行六维度详细评审' + (f'（含 {attached_figures} 张整图）' if attached_figures else ''))
+        prompt = build_detailed_content(
+            blocks,
+            metadata,
+            figure_urls,
+            image_detail=settings.review_image_detail or None,
+        )
         # 校验通过后，由程序计算维度分、加权总分、等级与答辩建议（不让模型自己给）。
         detailed = await _stage_call(task, 'reviewing', '六维度评审', prompt,
                                      lambda v: validate_detailed(v, blocks, metadata, task.id))
         for warning in detailed.get('validation_warnings', []):
             task.store.log(task.id, warning, 'warning')
-        task.save_checkpoint(detailed=detailed)
+        task.save_checkpoint(detailed=detailed, attached_figures=attached_figures)
         score = detailed['total_score'] if detailed['total_score'] is not None else '材料不足'
         task.update(message=f"六维度评审完成：总分 {score}，{detailed['grade'] or ''}，建议「{detailed['recommendation']}」", progress=stage_progress('reviewing', 1))
 
@@ -213,7 +247,6 @@ async def run(task: Task) -> None:
                                   lambda v: validate_synthesis(v, detailed))
 
     # 汇总最终结果。
-    config = task.request['model_config']
     result = {
         'task_id': task.id,
         'metadata': metadata,
@@ -227,6 +260,7 @@ async def run(task: Task) -> None:
             'pdf_path': str(task.dir / 'source.pdf'), 'parse_dir': task.checkpoint.get('parse_dir'),
             'markdown_path': paper.get('markdown_path'), 'block_count': len(blocks),
             'page_count': max((b['page'] for b in blocks), default=0),
+            'attached_figures': attached_figures,
         },
         'usage': task.usage,
     }

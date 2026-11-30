@@ -65,6 +65,15 @@ class Settings(BaseSettings):
     # 输出上限。两个模型都是推理模型，思考过程的 token 也计入此上限，设得太小会导致输出被截断、任务失败。
     deepseek_output_tokens: int = 384000
 
+    # ==================== 图文混排评审（原 PDF 整图裁切直传）====================
+    # 启用后，当所选模型支持原生视觉（如 deepseek-flash）时，把原 PDF 按排版合并裁切出的完整图表插在对应文本块下方一并评审；
+    # 纯文本模型（如 deepseek-v4-pro）自动降级回纯文本评审。
+    review_enable_images: bool = True
+    review_figure_dpi: int = 130          # 原 PDF 整图裁切清晰度（DPI）
+    review_max_images: int = 180          # 单篇送入模型的整图数量上限（DeepSeek Flash 上限 600）
+    review_max_images_mb: float = 30.0    # 单次请求内联图片 Base64 总大小上限（留余量低于 48 MiB）
+    review_image_detail: str = ''         # 可选 low / high / 留空（自动）
+
     # ==================== 视觉模型（可选，兼容 OpenAI 接口）====================
     # 默认指向阿里云百炼 Qwen3-VL-Plus；留空 vlm_api_key 表示暂不启用图片理解/复核。
     vlm_api_key: str = ''

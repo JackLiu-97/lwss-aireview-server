@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional
 import httpx
 
 from .config import settings
+from .figures import extract_whole_figures
 from .pdf_repair import repair_blocks_with_pdf
 
 # 进度回调：progress(说明文字, 解析阶段内的完成比例 0–1)。
@@ -38,6 +39,32 @@ _DIV_OPEN_RE = re.compile(r'^\s*<div\b[^>]*>\s*', re.I)
 _DIV_CLOSE_RE = re.compile(r'\s*</div>\s*$', re.I)
 _IMG_TAG_RE = re.compile(r'<img\b[^>]*>', re.I)
 _TR_RE = re.compile(r'<tr\b[^>]*>(.*?)</tr>', re.I | re.S)
+# 识别主图题/主表题（用于判断同页连续子图何时合并为一张完整大图、何时另起新图）。
+_MAIN_FIG_CAP_RE = re.compile(
+    r'(?:^|\n)\s*(?:图\s*(?:[\dA-Za-z]|[^\s(（]{2,})|表\s*(?:[\dA-Za-z]|[^\s(（]{2,})|(?:Fig\.?|Figure|Table)\s*[\dA-Za-z])',
+    re.I,
+)
+
+
+def _union_bbox(a: Optional[List[float]], b: Optional[List[float]]) -> Optional[List[float]]:
+    if not a:
+        return b
+    if not b:
+        return a
+    return [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])]
+
+
+def _has_main_caption(text: str) -> bool:
+    return bool(text and _MAIN_FIG_CAP_RE.search(text))
+
+
+def _same_figure_row(prev_box: Optional[List[float]], cur_box: Optional[List[float]]) -> bool:
+    """判断当前子图是否与上一整图处于同一行或包含在其底行区域内（用于主图题挂在非末子图时的兜底合并）。"""
+    if not prev_box or not cur_box:
+        return False
+    same_single_row = abs(prev_box[1] - cur_box[1]) <= 40 and abs(prev_box[3] - cur_box[3]) <= 60
+    in_bottom_row = cur_box[1] >= prev_box[1] - 15 and cur_box[1] <= prev_box[3] + 10 and cur_box[3] <= prev_box[3] + 40
+    return same_single_row or in_bottom_row
 _TD_RE = re.compile(r'<(td|th)(\b[^>]*)>(.*?)</\1>', re.I | re.S)
 _TABLE_CLOSE_RE = re.compile(r'</table>\s*$', re.I)
 _TABLE_INNER_RE = re.compile(r'<table\b[^>]*>(.*?)</table>', re.I | re.S)
@@ -215,20 +242,59 @@ def normalize_blocks(raw: Any) -> List[Dict[str, Any]]:
             ]
             text = '\n'.join(p for p in parts if p)
 
-        # 纯图片/图表块无任何文字但有裁剪图时，保留占位并合并同页相邻占位。
-        if not text.strip():
-            if btype in ('image', 'chart') and x.get('img_path'):
-                if items and items[-1].get('_img_placeholder') and items[-1]['page'] == page:
-                    cnt = items[-1]['_img_count'] + 1
-                    items[-1]['_img_count'] = cnt
-                    items[-1]['text'] = f'[图片占位：原文第 {page} 页包含 {cnt} 张图片/图表，图内视觉细节未转写]'
+        # 同页连续的 image / chart 子图按原论文排版合并为同一张“完整大图”（合并题注与并集 bbox）。
+        if btype in ('image', 'chart') and (text.strip() or x.get('img_path')):
+            has_text = bool(text.strip())
+            has_main = _has_main_caption(text)
+            prev = items[-1] if items else None
+            can_merge = (
+                prev is not None
+                and prev.get('_is_figure')
+                and prev['page'] == page
+                and (
+                    not prev.get('_has_main_cap')
+                    or (not has_main and _same_figure_row(prev.get('bbox'), bbox))
+                )
+            )
+            if can_merge:
+                prev['bbox'] = _union_bbox(prev.get('bbox'), bbox)
+                if btype == 'chart':
+                    prev['type'] = 'chart'
+                prev['_fig_count'] = prev.get('_fig_count', 1) + 1
+                if has_text:
+                    # 合并去重子图题与主图题。
+                    existing_lines = prev.get('_fig_lines', [])
+                    for line in text.splitlines():
+                        line_s = line.strip()
+                        if line_s and line_s not in existing_lines:
+                            existing_lines.append(line_s)
+                    prev['_fig_lines'] = existing_lines
+                    prev['text'] = '\n'.join(existing_lines)
+                    prev['_img_placeholder'] = False
+                    if has_main:
+                        prev['_has_main_cap'] = True
+                elif prev.get('_img_placeholder'):
+                    cnt = prev['_fig_count']
+                    prev['text'] = f'[图片占位：原文第 {page} 页包含 {cnt} 张图片/图表，图内视觉细节未转写]'
+            else:
+                if has_text:
+                    fig_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                    items.append({
+                        'type': btype, 'text': '\n'.join(fig_lines), 'page': page, 'bbox': bbox,
+                        '_is_figure': True, '_fig_count': 1, '_fig_lines': fig_lines,
+                        '_img_placeholder': False, '_has_main_cap': has_main,
+                    })
                 else:
                     items.append({
                         'type': btype,
                         'text': f'[图片占位：原文第 {page} 页包含图片/图表，图内视觉细节未转写]',
                         'page': page, 'bbox': bbox,
-                        '_img_placeholder': True, '_img_count': 1,
+                        '_is_figure': True, '_fig_count': 1, '_fig_lines': [],
+                        '_img_placeholder': True, '_has_main_cap': False,
                     })
+            continue
+
+        if not text.strip():
             continue
 
         items.append({'type': btype, 'text': text, 'page': page, 'bbox': bbox})
@@ -244,7 +310,11 @@ def load_cached(target: Path):
     """读取已有的解析结果；blocks.json 存在说明这份解析是完整的。没有则返回 None。"""
     blocks_file = target / 'blocks.json'
     if blocks_file.exists():
-        return {'blocks': json.loads(blocks_file.read_text(encoding='utf-8')), 'markdown_path': str(target / 'paper.md') if (target / 'paper.md').exists() else None}
+        return {
+            'blocks': json.loads(blocks_file.read_text(encoding='utf-8')),
+            'markdown_path': str(target / 'paper.md') if (target / 'paper.md').exists() else None,
+            'parse_dir': str(target),
+        }
     return None
 
 
@@ -350,16 +420,20 @@ def reprocess_parse_dir(target: Path, pdf_path: Optional[Path] = None) -> Dict[s
     repairs: List[Dict[str, Any]] = []
     if source_pdf and source_pdf.is_file():
         blocks, repairs = repair_blocks_with_pdf(blocks, source_pdf)
+        blocks = extract_whole_figures(blocks, source_pdf, target, dpi=settings.review_figure_dpi)
     if markdown:
         shutil.copyfile(markdown, target / 'paper.md')
     # blocks.json 最后写入（先写临时文件再改名）：它存在就代表这份解析结果完整、可复用。
     tmp = target / 'blocks.json.part'
     tmp.write_text(json.dumps(blocks, ensure_ascii=False, indent=2), encoding='utf-8')
     tmp.replace(target / 'blocks.json')
+    figures_count = sum(1 for b in blocks if b.get('figure_path'))
     return {
         'blocks': blocks,
         'markdown_path': str(target / 'paper.md') if markdown else None,
+        'parse_dir': str(target),
         'repairs': repairs,
+        'figures_count': figures_count,
     }
 
 
