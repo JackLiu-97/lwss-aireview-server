@@ -25,6 +25,7 @@ from .progress import stage_progress
 from .prompts import build_detailed_content, build_detailed_prompt, build_synthesis_prompt, format_prompt_for_audit
 from .standards import STANDARD
 from .validation import ValidationFailed, validate_detailed, validate_synthesis
+from .verifier import verify_detailed_issues
 
 # 解析锁：同一份 PDF（按 SHA-256 区分）同时被多个任务提交时，只让一个任务调用 MinerU，
 # 其余任务等它解析完后直接复用结果，避免重复解析浪费额度。
@@ -241,7 +242,45 @@ async def run(task: Task) -> None:
         score = detailed['total_score'] if detailed['total_score'] is not None else '材料不足'
         task.update(message=f"六维度评审完成：总分 {score}，{detailed['grade'] or ''}，建议「{detailed['recommendation']}」", progress=stage_progress('reviewing', 1))
 
-    # 第四步：综合评议与修改清单（只基于第三步的结果，不再传整篇论文）。
+    # 第三点五步：原 PDF 整页截图事实核验（仅核验带定位的负面意见，有确凿事实错误则丢弃并重算答辩建议）。
+    verification = task.checkpoint.get('verification')
+    if settings.review_enable_verifier and not task.checkpoint.get('verified'):
+        pdf_for_verify = task.dir / 'source.pdf'
+        if not pdf_for_verify.is_file() and parse_path and (parse_path / 'mineru').is_dir():
+            pdf_for_verify = next((parse_path / 'mineru').rglob('*_origin.pdf'), pdf_for_verify)
+        located_neg = sum(
+            1 for r in detailed.get('reviews', []) for iss in r.get('issues', [])
+            if iss.get('severity') in ('major', 'minor') and iss.get('evidence')
+        )
+        if located_neg and pdf_for_verify.is_file():
+            task.stage('verifying', f'正在结合原 PDF 页面截图核验 {located_neg} 条评审意见')
+            detailed, verification = await verify_detailed_issues(
+                detailed,
+                pdf_for_verify,
+                metadata,
+                on_usage=lambda u: task.add_usage('verifying', u),
+                on_progress=lambda done, tot: task.update(
+                    message=f'事实核验进行中：已完成 {done} / {tot} 条意见',
+                    progress=stage_progress('verifying', done / max(1, tot)),
+                ),
+            )
+            audit_dir = task.dir / 'model'
+            audit_dir.mkdir(parents=True, exist_ok=True)
+            (audit_dir / 'verifier.json').write_text(json.dumps(verification, ensure_ascii=False, indent=2), encoding='utf-8')
+            for dropped in verification.get('dropped_issues', []):
+                task.store.log(
+                    task.id,
+                    f"事实核验已丢弃误判：[{dropped.get('dimension')}/{dropped.get('severity')}] {dropped.get('title')}（原因：{dropped.get('reason')}）",
+                    'info',
+                )
+            if verification.get('checked_count'):
+                task.update(
+                    message=f"事实核验完成：核验 {verification['checked_count']} 条，保留 {verification['kept_count']} 条，丢弃 {verification['dropped_count']} 条误判",
+                    progress=stage_progress('verifying', 1),
+                )
+            task.save_checkpoint(detailed=detailed, verified=True, verification=verification)
+
+    # 第四步：综合评议与修改清单（只基于核验过滤后的结果，不再传整篇论文）。
     task.stage('synthesizing', '模型正在生成综合评议与修改清单')
     synthesis = await _stage_call(task, 'synthesizing', '综合评议', build_synthesis_prompt(detailed, metadata),
                                   lambda v: validate_synthesis(v, detailed))
@@ -262,6 +301,7 @@ async def run(task: Task) -> None:
             'page_count': max((b['page'] for b in blocks), default=0),
             'attached_figures': attached_figures,
         },
+        'verification': verification,
         'usage': task.usage,
     }
     text = json.dumps(result, ensure_ascii=False)

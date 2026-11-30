@@ -15,6 +15,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from .models import PDFIUM_LOCK
+
 log = logging.getLogger('review.pdf_repair')
 
 # 1:1 标点宽窄与连接符归一化，仅用于 Diff 对齐（保留 MinerU 原中文标点）。
@@ -188,27 +190,28 @@ def extract_native_pages(pdf_path: Path) -> Dict[int, _PageIndex]:
         return {}
     pages: Dict[int, _PageIndex] = {}
     doc = None
-    try:
-        doc = pdfium.PdfDocument(str(pdf_path))
-        for i in range(len(doc)):
-            page = doc[i]
-            tp = None
-            try:
-                tp = page.get_textpage()
-                txt = (tp.get_text_range() or '').replace('\r\n', '\n').replace('\r', '\n')
-                idx = _PageIndex(txt)
-                if len(idx.compact) >= 20:
-                    pages[i + 1] = idx
-            finally:
-                if tp is not None:
-                    tp.close()
-                page.close()
-    except Exception as e:  # noqa: BLE001
-        log.debug('跳过原生 PDF 文本提取（%s）：%s', pdf_path, e)
-        return {}
-    finally:
-        if doc is not None:
-            doc.close()
+    with PDFIUM_LOCK:
+        try:
+            doc = pdfium.PdfDocument(str(pdf_path))
+            for i in range(len(doc)):
+                page = doc[i]
+                tp = None
+                try:
+                    tp = page.get_textpage()
+                    txt = (tp.get_text_range() or '').replace('\r\n', '\n').replace('\r', '\n')
+                    idx = _PageIndex(txt)
+                    if len(idx.compact) >= 20:
+                        pages[i + 1] = idx
+                finally:
+                    if tp is not None:
+                        tp.close()
+                    page.close()
+        except Exception as e:  # noqa: BLE001
+            log.debug('跳过原生 PDF 文本提取（%s）：%s', pdf_path, e)
+            return {}
+        finally:
+            if doc is not None:
+                doc.close()
     return pages
 
 

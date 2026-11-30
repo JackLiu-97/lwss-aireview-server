@@ -14,6 +14,8 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .models import PDFIUM_LOCK
+
 log = logging.getLogger('review.figures')
 
 # 裁切并集框时的外扩边距（0~1000 归一化坐标），避免切掉贴边的坐标轴刻度或子图标号，同时避免半截切入下方主图题。
@@ -88,37 +90,38 @@ def extract_whole_figures(
     updated = [dict(b) for b in blocks]
     saved = 0
     doc = None
-    try:
-        doc = pdfium.PdfDocument(str(pdf_path))
-        total_pages = len(doc)
-        scale = dpi / 72.0
-        for page_num, block_indices in sorted(by_page.items()):
-            if page_num < 1 or page_num > total_pages:
-                continue
-            page = doc[page_num - 1]
-            bitmap = None
-            try:
-                bitmap = page.render(scale=scale)
-                page_img = bitmap.to_pil()
-                for idx in block_indices:
-                    b = updated[idx]
-                    crop = _crop_box_from_pil(page_img, b['bbox'])
-                    if crop is None:
-                        continue
-                    rel = f"figures/{b['id']}_p{page_num}.jpg"
-                    out_file = parse_dir / rel
-                    crop.save(out_file, format='JPEG', quality=84, optimize=True)
-                    b['figure_path'] = rel
-                    saved += 1
-            finally:
-                if bitmap is not None:
-                    bitmap.close()
-                page.close()
-    except Exception as e:  # noqa: BLE001
-        log.warning('原 PDF 整图裁切异常（%s），将保留已成功裁切的 %d 张图：%s', pdf_path.name, saved, e)
-    finally:
-        if doc is not None:
-            doc.close()
+    with PDFIUM_LOCK:
+        try:
+            doc = pdfium.PdfDocument(str(pdf_path))
+            total_pages = len(doc)
+            scale = dpi / 72.0
+            for page_num, block_indices in sorted(by_page.items()):
+                if page_num < 1 or page_num > total_pages:
+                    continue
+                page = doc[page_num - 1]
+                bitmap = None
+                try:
+                    bitmap = page.render(scale=scale)
+                    page_img = bitmap.to_pil()
+                    for idx in block_indices:
+                        b = updated[idx]
+                        crop = _crop_box_from_pil(page_img, b['bbox'])
+                        if crop is None:
+                            continue
+                        rel = f"figures/{b['id']}_p{page_num}.jpg"
+                        out_file = parse_dir / rel
+                        crop.save(out_file, format='JPEG', quality=84, optimize=True)
+                        b['figure_path'] = rel
+                        saved += 1
+                finally:
+                    if bitmap is not None:
+                        bitmap.close()
+                    page.close()
+        except Exception as e:  # noqa: BLE001
+            log.warning('原 PDF 整图裁切异常（%s），将保留已成功裁切的 %d 张图：%s', pdf_path.name, saved, e)
+        finally:
+            if doc is not None:
+                doc.close()
 
     if saved:
         log.info('原 PDF 整图裁切完成（%s）：共生成 %d 张原排版整图', pdf_path.name, saved)

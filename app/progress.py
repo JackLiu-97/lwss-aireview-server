@@ -7,11 +7,11 @@ import math
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
-# 各阶段占总进度的区间：下载 1–3，解析 3–34，六维度评审 35–74，综合评议 75–98，完成 100。
-STAGE_RANGES = {'queued': (0, 1), 'downloading': (1, 3), 'parsing': (3, 34), 'reviewing': (35, 74), 'synthesizing': (75, 98), 'completed': (100, 100)}
-ORDER = ['downloading', 'parsing', 'reviewing', 'synthesizing']
-# 各阶段的预计耗时（秒），用于插值和估算剩余时间。实测 91 页论文：解析约 60 秒，评审约 145 秒，综合评议约 36 秒。
-EXPECTED_SECONDS = {'downloading': 10, 'parsing': 150, 'reviewing': 420, 'synthesizing': 120}
+# 各阶段占总进度的区间：下载 1–3，解析 3–34，六维度评审 35–68，事实核验 69–80，综合评议 81–98，完成 100。
+STAGE_RANGES = {'queued': (0, 1), 'downloading': (1, 3), 'parsing': (3, 34), 'reviewing': (35, 68), 'verifying': (69, 80), 'synthesizing': (81, 98), 'completed': (100, 100)}
+ORDER = ['downloading', 'parsing', 'reviewing', 'verifying', 'synthesizing']
+# 各阶段的预计耗时（秒），用于插值和估算剩余时间。
+EXPECTED_SECONDS = {'downloading': 10, 'parsing': 150, 'reviewing': 360, 'verifying': 60, 'synthesizing': 100}
 
 
 def stage_progress(stage: str, fraction: float) -> int:
@@ -50,7 +50,7 @@ def live(row: Any) -> Dict[str, Any]:
     stage_elapsed = _seconds(row['stage_started_at']) or 0
     out['stage_elapsed_seconds'] = stage_elapsed
     expected = EXPECTED_SECONDS[row['stage']]
-    if row['stage'] in ('reviewing', 'synthesizing'):
+    if row['stage'] in ('reviewing', 'verifying', 'synthesizing'):
         # 模型阶段：取“已记录进度”与“按时间插值进度”中较大者，保证不倒退。
         out['progress'] = max(out['progress'], stage_progress(row['stage'], timed_fraction(stage_elapsed, expected)))
     start, end = STAGE_RANGES[row['stage']]

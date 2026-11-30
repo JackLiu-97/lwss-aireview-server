@@ -74,6 +74,14 @@ class Settings(BaseSettings):
     review_max_images_mb: float = 30.0    # 单次请求内联图片 Base64 总大小上限（留余量低于 48 MiB）
     review_image_detail: str = ''         # 可选 low / high / 留空（自动）
 
+    # ==================== 事实核验 Agent（出报告前原 PDF 整页截图复核）====================
+    # 启用后，在生成综合评议与 PDF 报告前，逐条把带定位的负面意见及对应原 PDF 整页截图发给 deepseek-flash 复核，
+    # 发现明确事实/解析误判则直接丢弃，无误则保留。
+    review_enable_verifier: bool = True
+    verifier_dpi: int = 140               # 核验用原 PDF 整页截图清晰度（DPI）
+    verifier_concurrency: int = 4         # 单篇论文内并发核验的意见条数上限
+    verifier_max_pages_per_issue: int = 4 # 单条意见最多附带的定位页/相邻页截图数
+
     # ==================== 视觉模型（可选，兼容 OpenAI 接口）====================
     # 默认指向阿里云百炼 Qwen3-VL-Plus；留空 vlm_api_key 表示暂不启用图片理解/复核。
     vlm_api_key: str = ''

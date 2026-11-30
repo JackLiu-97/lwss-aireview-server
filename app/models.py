@@ -10,12 +10,16 @@ import base64
 import io
 import mimetypes
 import re
+import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 import httpx
 
 from .config import settings
+
+# pypdfium2 底层 PDFium C 库不支持多线程并发打开/渲染同一进程内的文档，统一用进程内锁串行保护（单页仅十余毫秒）。
+PDFIUM_LOCK = threading.Lock()
 
 # 可选模型目录：对外的模型 id → 配置中对应的实际模型名字段与视觉能力标记。
 CATALOG = [
@@ -127,25 +131,26 @@ def render_pdf_page_png(pdf_path: Union[Path, str], page: int, dpi: int = 150) -
     if page < 1:
         raise ModelError(f'PDF 页码必须从 1 开始，收到：{page}', status=400)
     doc = None
-    try:
-        doc = pdfium.PdfDocument(str(path))
-        if page > len(doc):
-            raise ModelError(f'PDF 页码越界：请求第 {page} 页，共 {len(doc)} 页', status=400)
-        p = doc[page - 1]
-        bitmap = None
+    with PDFIUM_LOCK:
         try:
-            bitmap = p.render(scale=dpi / 72.0)
-            pil_img = bitmap.to_pil()
-            buf = io.BytesIO()
-            pil_img.save(buf, format='PNG')
-            return buf.getvalue()
+            doc = pdfium.PdfDocument(str(path))
+            if page > len(doc):
+                raise ModelError(f'PDF 页码越界：请求第 {page} 页，共 {len(doc)} 页', status=400)
+            p = doc[page - 1]
+            bitmap = None
+            try:
+                bitmap = p.render(scale=dpi / 72.0)
+                pil_img = bitmap.to_pil()
+                buf = io.BytesIO()
+                pil_img.save(buf, format='PNG')
+                return buf.getvalue()
+            finally:
+                if bitmap is not None:
+                    bitmap.close()
+                p.close()
         finally:
-            if bitmap is not None:
-                bitmap.close()
-            p.close()
-    finally:
-        if doc is not None:
-            doc.close()
+            if doc is not None:
+                doc.close()
 
 
 def build_user_content(
