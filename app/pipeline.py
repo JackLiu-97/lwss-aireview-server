@@ -180,6 +180,8 @@ async def _prepare_paper(task: Task) -> Dict[str, Any]:
     finally:
         lock.release()
     pages = max((b['page'] for b in result['blocks']), default=0)
+    if result.get('repairs'):
+        task.store.log(task.id, f"已通过原 PDF 原生文字层自动校准 {len(result['repairs'])} 处解析失真", 'info')
     task.update(message=f"论文解析完成：{len(result['blocks'])} 个文本块，{pages} 页", progress=stage_progress('parsing', 1))
     task.save_checkpoint(parse_dir=str(target))
     return result

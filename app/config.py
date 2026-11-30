@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     transient_retries: int = 2
 
     # ==================== 论文下载 ====================
-    max_download_bytes: int = 30 * 1024 * 1024  # 论文 PDF 大小上限（30 MB）
+    max_download_bytes: int = 200 * 1024 * 1024  # 论文 PDF 大小上限（200 MB）
     download_timeout_seconds: int = 120
     # 是否允许下载内网 / 本机地址的论文。默认禁止，防止接口被利用去访问内网服务（SSRF）；论文放在内网存储时设为 true。
     allow_private_urls: bool = False

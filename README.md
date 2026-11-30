@@ -27,7 +27,7 @@ FastAPI 服务：调用方提交论文 PDF 地址 → 下载 → MinerU 解析�
 
 | 参数 | 类型 | 必填 | 含义与限制 |
 | --- | --- | --- | --- |
-| `paper_url` | string | 是 | 服务端可直接下载的 PDF HTTP/HTTPS 地址，不是本地文件路径或网页预览链接。默认文件上限 30 MiB（可由 `MAX_DOWNLOAD_BYTES` 调整）。内网/本机地址默认禁止，测试时需服务端设置 `ALLOW_PRIVATE_URLS=true` |
+| `paper_url` | string | 是 | 服务端可直接下载的 PDF HTTP/HTTPS 地址，不是本地文件路径或网页预览链接。默认文件上限 200 MiB（可由 `MAX_DOWNLOAD_BYTES` 调整）。内网/本机地址默认禁止，测试时需服务端设置 `ALLOW_PRIVATE_URLS=true` |
 | `metadata` | object | 是 | 论文背景信息，决定学位要求、学科要求和评分权重，字段见下表 |
 | `model` | string 或 null | 否 | `deepseek-flash` 或 `deepseek-v4-pro`；省略、null 或空字符串时使用服务端 `REVIEW_MODEL`，其默认值为 `deepseek-flash` |
 

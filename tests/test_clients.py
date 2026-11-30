@@ -170,3 +170,107 @@ def test_old_node_database_path_is_ignored(monkeypatch):
     assert str(s.db_path) == '/tmp/x/api.sqlite3'
     monkeypatch.setenv('API_DATABASE_PATH', '/tmp/y.sqlite3')
     assert str(Settings(_env_file=None).db_path) == '/tmp/y.sqlite3'
+
+
+def test_normalize_blocks_cleans_headers_codes_tables_and_contiguous_ids():
+    raw = [
+        {'type': 'header', 'text': '某某大学博士学位论文', 'page_idx': 0},
+        {'type': 'text', 'text': '第一章 绪论', 'text_level': 1, 'page_idx': 0},
+        {'type': 'image', 'img_path': 'images/a.jpg', 'image_caption': [], 'page_idx': 0},
+        {'type': 'chart', 'img_path': 'images/b.jpg', 'chart_caption': [], 'page_idx': 0},
+        {'type': 'page_number', 'text': '1', 'page_idx': 0},
+        {
+            'type': 'code',
+            'code_caption': ['算法 1 核心伪码'],
+            'code_body': '<div class="mineru-algorithm">\n1: x = 1\n</div>',
+            'page_idx': 1,
+        },
+        {
+            'type': 'table',
+            'table_caption': ['表 3.4 回归结果'],
+            'table_body': (
+                '<table><tr><td>变量</td><td>(1)</td><td>(2)</td><td>(3)</td><td>(4)</td></tr>'
+                '<tr><td>Observations</td><td></td><td></td><td>2,631</td><td></td></tr></table>'
+            ),
+            'page_idx': 1,
+        },
+        {'type': 'header', 'text': '页眉', 'page_idx': 2},
+        {'type': 'page_number', 'text': '3', 'page_idx': 2},
+        {
+            'type': 'table',
+            'table_caption': [],
+            'table_body': '<table><tr><td>R2</td><td>0.1</td><td>0.2</td><td>0.3</td><td>0.4</td></tr></table>',
+            'page_idx': 2,
+        },
+        {
+            'type': 'table',
+            'table_caption': ['表 3.3 扩增效果'],
+            'table_body': '<table><tr><td>模态</td><td>原始</td><td>平移</td><td>旋转</td><td>缩放</td></tr>'
+                          '<tr><td>声学</td><td></td><td></td><td></td><td></td></tr></table>',
+            'page_idx': 3,
+        },
+    ]
+    blocks = mineru.normalize_blocks(raw)
+    # 编号必须连续无空洞，且页眉/页码已过滤。
+    assert [b['id'] for b in blocks] == ['b1', 'b2', 'b3', 'b4', 'b5']
+    assert blocks[0]['text'] == '# 第一章 绪论'
+    assert '包含 2 张图片/图表' in blocks[1]['text']
+    assert '算法 1 核心伪码' in blocks[2]['text'] and '1: x = 1' in blocks[2]['text'] and '<div' not in blocks[2]['text']
+    # 跨页续表已合并，且居中单值已转为 colspan="4"。
+    assert '<td colspan="4">2,631</td>' in blocks[3]['text']
+    assert '<td>R2</td>' in blocks[3]['text']
+    assert '表 3.4 回归结果' in blocks[3]['text']
+    # 全空数据行（图片表格）附加了说明。
+    assert '可能为内嵌图片' in blocks[4]['text']
+
+
+def test_pdf_repair_restores_dropped_refs_values_greek_and_keeps_real_typos(tmp_path):
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+    from app.pdf_repair import repair_blocks_with_pdf
+    from app.reports import FONT
+
+    pdf_path = tmp_path / 'sample.pdf'
+    c = canvas.Canvas(str(pdf_path), pagesize=A4)
+    c.setFont(FONT, 11)
+    y = 780
+    for line in [
+        '本研究综合采用多源遥感及专题地理资料（表 2-1）。区域分析如下。',
+        '图 1-7 展示了国内外常见的两种三角闸门驱动方式。',
+        '该砂质土坝模型渗流量最大可达 1.85 ml/min，下游流土左侧滑移量约为 8 cm，需加固。',
+        '其中 5# 和 6# 裂缝均被检出，实际原稿此处留空：真实为空 。',
+        '图 4-7 试样尺度灌浆模型',
+        '临界状态参数 ξ = 0.7',
+        '集团归母营运利润为 1,179.89 亿元，但另处原稿真写错为 2.345.67 亿元。',
+    ]:
+        c.drawString(50, y, line)
+        y -= 28
+    c.showPage()
+    c.save()
+
+    blocks = [
+        {'id': 'b1', 'type': 'text', 'page': 1, 'bbox': None,
+         'text': '本研究综合采用多源遥感及专题地理资料（表 ）。区域分析如下。'},
+        {'id': 'b2', 'type': 'text', 'page': 1, 'bbox': None,
+         'text': '图 展示了国内外常见的两种三角闸门驱动方式。'},
+        {'id': 'b3', 'type': 'text', 'page': 1, 'bbox': None,
+         'text': '该砂质土坝模型渗流量最大可达 ，下游流土左侧滑移量约为cm，需加固。'},
+        {'id': 'b4', 'type': 'text', 'page': 1, 'bbox': None,
+         'text': '其中 和 裂缝均被检出，实际原稿此处留空：真实为空 。'},
+        {'id': 'b5', 'type': 'image', 'page': 1, 'bbox': None,
+         'text': '图 试样尺度灌浆模型'},
+        {'id': 'b6', 'type': 'table', 'page': 1, 'bbox': None,
+         'text': '<table><tr><td> $\\zeta = 0.7$ </td></tr></table>'},
+        {'id': 'b7', 'type': 'text', 'page': 1, 'bbox': None,
+         'text': '集团归母营运利润为 1.179.89 亿元，但另处原稿真写错为 2.345.67 亿元。'},
+    ]
+    repaired, logs = repair_blocks_with_pdf(blocks, pdf_path)
+    assert '（表 2-1）' in repaired[0]['text']
+    assert repaired[1]['text'].startswith('图 1-7 展示了')
+    assert '1.85 ml/min' in repaired[2]['text'] and '约为 8 cm' in repaired[2]['text']
+    assert '5# 和 6#' in repaired[3]['text'] and '真实为空 。' in repaired[3]['text']
+    assert repaired[4]['text'] == '图 4-7 试样尺度灌浆模型'
+    assert '\\xi = 0.7' in repaired[5]['text'] and '\\zeta' not in repaired[5]['text']
+    assert '1,179.89' in repaired[6]['text'] and '2.345.67' in repaired[6]['text']
+    assert len(logs) >= 7
+

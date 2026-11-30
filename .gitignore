@@ -12,6 +12,7 @@
 # Papers, accounts, results, generated samples and local backups.
 data/
 local/
+test_data/
 uploads/
 datasets/
 exports/
@@ -32,6 +33,7 @@ logs/
 *.db-*
 *.dump
 *.zip
+*.rar
 *.7z
 *.tar
 *.gz
