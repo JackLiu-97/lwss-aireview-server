@@ -46,6 +46,8 @@ tmp_*
 # Dependencies, environments, build and test output.
 node_modules/
 runtime/
+!/app/runtime/
+!/app/runtime/*.py
 .venv/
 venv/
 __pycache__/

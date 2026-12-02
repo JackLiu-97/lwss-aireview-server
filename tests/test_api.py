@@ -8,8 +8,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import pipeline
-from app.db import Lost
 from app.main import app, store
+from app.runtime.store import Lost
 from tests.helpers import BLOCKS, METADATA, detailed_raw, synthesis_raw
 
 state = {'running': 0, 'peak': 0, 'parses': 0, 'fail_once': set()}

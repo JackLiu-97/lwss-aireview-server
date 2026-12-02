@@ -1,6 +1,6 @@
 import pytest
 
-from app.validation import ValidationFailed, validate_detailed, validate_synthesis
+from app.review.validator import ValidationFailed, validate_detailed, validate_synthesis
 from tests.helpers import BLOCKS, METADATA, detailed_raw, synthesis_raw
 
 

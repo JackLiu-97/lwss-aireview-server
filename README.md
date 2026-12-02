@@ -1,14 +1,127 @@
 # lwss-aireview-server · 论文 AI 评审服务
 
-FastAPI 服务：调用方提交论文 PDF 地址 → 下载 → MinerU 解析为 Markdown 与带页码的文本块 → DeepSeek 六维度评审 + 专项审查 → 程序计分 → 综合评议与修改清单。
+基于 FastAPI 构建的异步学位论文 AI 评审服务：提交论文 PDF 下载地址 → 安全下载 → MinerU 云端解析与本地文本块清洗 → 原版 PDF 文字层局部 Diff 校准与原排版整图裁切 → 多模态六维度初审 + 专项审查 + 程序确定性计分 → 出报告前原版 PDF 整页截图客观事实核验 → 综合评议与优先级修改清单 → 生成中文排版 PDF 报告。
 
-评审口径与原 WenhengReview 项目完全一致：评审标准、六维度细则、学位权重、默认评审提示词、专项审查、学科专业目录都从原项目导出到 `app/standard.json`，测试会逐字比对提示词。与原项目的区别是：不接收提示词版本参数（固定使用系统默认提示词），论文通过地址提交而不是上传。
+评审标准、六维度细则、学位权重、默认维度提示词、专项审查与学科专业目录均自原 `WenhengReview` 项目导出至 `app/standard.json`，单元测试逐字核对提示词快照与计分规则。
 
-## 接口
+---
 
-服务提供三个业务接口，均返回 JSON。默认地址为 `http://127.0.0.1:8080`，远程调用时换成实际部署地址。在线文档：`/docs`；接口定义：`/openapi.json`。
+## 系统全流程与源码文件对应图
 
-调用顺序：**提交论文 → 保存 `task_id` → 轮询状态 → 成功后读取 PDF 报告路径**。需要展示过程时调用日志接口。建议每 3–5 秒查询一次，`done=true` 时停止轮询，并根据 `status` 区分成功或失败。
+下图将**从 HTTP 请求入队到最终输出 `report.pdf` 的每一步**直接映射到对应的代码文件：
+
+```mermaid
+flowchart TD
+    subgraph S0["Stage 0 · 接口接单与后台队列调度 (main + runtime/)"]
+        API["POST /api/reviews 请求入站<br/>app/main.py"]
+        META["校验学位/学科/年月与模型配置<br/>app/review/standards.py + app/review/llm_client.py"]
+        QUEUE["写入 SQLite queued 队列并返回 task_id<br/>app/runtime/store.py"]
+        WORKER["固定线程池原子领单 + 启动异步心跳/围栏<br/>app/runtime/worker.py + app/runtime/task_runner.py"]
+        PIPE["进入 7 步评审总控编排（支持断点续跑）<br/>app/pipeline.py"]
+        API --> META --> QUEUE --> WORKER --> PIPE
+    end
+
+    subgraph S1["Step 1 · 安全下载论文 PDF (downloading)"]
+        DL["白名单与 SSRF 内网拦截 → 流式下载 source.pdf + 计算 SHA-256<br/>app/parsing/downloader.py"]
+    end
+
+    subgraph S2["Step 2 · MinerU 云端解析与块清洗 (parsing 前半)"]
+        LOCK["按 PDF SHA-256 加锁去重 / 命中缓存直接复用<br/>app/parsing/service.py"]
+        MINERU["上传 PDF → 轮询页数进度 → 下载安全解压 mineru.zip<br/>app/parsing/mineru_client.py"]
+        CLEAN["去页眉页脚 / 校正单栏纵向乱序 / 合并跨页表 / 合并同页子图并集框<br/>app/parsing/block_cleaner.py + app/parsing/constants.py"]
+        LOCK --> MINERU --> CLEAN
+    end
+
+    subgraph S3["Step 3 · 原 PDF 文字校准与原排版整图裁切 (parsing 后半)"]
+        IDX["提取原 PDF 每页原生文字索引 + 建立公式/HTML 保护掩码<br/>app/common/pdf_engine.py + app/parsing/page_text_index.py"]
+        DIFF["k-gram 定位窗口 + SequenceMatcher 局部补洞与跨页双向续接<br/>app/parsing/diff_calibrator.py"]
+        SYM["校准数字/缩写单字 OCR、千分位标点、希腊字母与表格单元格<br/>app/parsing/symbol_calibrator.py"]
+        CROP["按并集 bbox 从原 PDF 裁切完整大图与内嵌图片表 → 落盘 blocks.json & figures/<br/>app/parsing/figure_cropper.py"]
+        IDX --> DIFF --> SYM --> CROP
+    end
+
+    subgraph S4["Step 4 · 六维度图文混排初审与确定性计分 (reviewing)"]
+        FIGURL["按张数与 MB 预算编码原排版整图 Data URL<br/>app/parsing/figure_cropper.py"]
+        DPROMPT["组装六维度提示词（整图紧贴对应文本块 ID 下方穿插）<br/>app/review/prompts.py"]
+        DLLM["检查 1M 上下文窗口 → 调用 DeepSeek 原生多模态模型<br/>app/review/llm_client.py"]
+        DVAL["校验 JSON 结构与证据原文对齐 → 程序确定性算总分/等级/初始建议<br/>app/review/validator.py + app/review/standards.py"]
+        FIGURL --> DPROMPT --> DLLM --> DVAL
+    end
+
+    subgraph S5["Step 5 · 出报告前原 PDF 整页截图事实核验 (verifying)"]
+        VPAGE["筛选带定位的 major/minor 意见 → 选定位页及相邻页渲染 140DPI 整页图<br/>app/review/fact_verifier.py + app/common/pdf_engine.py"]
+        VLLM["通用事实核验提示词 + 并发调用视觉模型判定 keep / drop<br/>app/review/prompts.py + app/review/llm_client.py"]
+        VRECALC["剔除确凿事实/解析误判意见 → 重新计算答辩建议并落盘 verifier.json<br/>app/review/fact_verifier.py + app/review/standards.py"]
+        VPAGE --> VLLM --> VRECALC
+    end
+
+    subgraph S6["Step 6 · 综合评议与修改清单生成 (synthesizing)"]
+        SPROMPT["仅传入核验后保留意见与锁定分数建议，构建综合评议提示词<br/>app/review/prompts.py"]
+        SLLM["调用模型生成总体评价、优缺点与优先级修改清单并校验全覆盖<br/>app/review/llm_client.py + app/review/validator.py"]
+        SPROMPT --> SLLM
+    end
+
+    subgraph S7["Step 7 · 结果归档与 PDF 报告生成 (completed)"]
+        REPORT["写入 result.json → ReportLab 渲染中文排版 report.pdf → 标记 100% 完成<br/>app/pipeline.py + app/reporting/pdf_report.py"]
+    end
+
+    PIPE --> DL --> LOCK
+    CLEAN --> IDX
+    CROP --> FIGURL
+    DVAL --> VPAGE
+    VRECALC --> SPROMPT
+    SLLM --> REPORT
+```
+
+### 目录结构速览
+
+```text
+app/
+├── __main__.py                  # 单进程启动入口（python -m app）
+├── config.py                    # 全局环境变量与运行配置
+├── main.py                      # FastAPI 3 个 HTTP 接口路由与请求/响应模型
+├── pipeline.py                  # 7 步评审全流程总控编排（按步骤顺序调用下方子包）
+├── standard.json                # 平台评审标准、细则、权重与学科目录数据快照
+│
+├── common/                      # 【公共无状态工具层】
+│   ├── errors.py                # 临时故障重试判定（is_transient）与密钥脱敏（safe_error）
+│   └── pdf_engine.py            # pypdfium2 进程锁（PDFIUM_LOCK）、原生文字提取与整页 PNG/JPEG 渲染
+│
+├── runtime/                     # 【队列、并发与容错底座】
+│   ├── store.py                 # SQLite 任务状态机、原子领单、心跳围栏（Lost）与事件日志
+│   ├── worker.py                # 固定大小后台 Worker 线程池与超时失联任务回收器
+│   ├── task_runner.py           # 单任务执行上下文、异步心跳协程与退避重试执行器
+│   └── progress.py              # 各阶段进度百分比区间映射、耗时平滑插值与 ETA 估算
+│
+├── parsing/                     # 【Step 1~3：论文获取、云端解析、清洗校准与整图裁切】
+│   ├── constants.py             # 解析层共享标记常量与异常定义
+│   ├── downloader.py            # Step 1：安全流式下载 PDF（白名单、防 SSRF、体积与文件头校验）
+│   ├── mineru_client.py         # Step 2a：MinerU v4 批量 API 上传、页数进度轮询与安全解压
+│   ├── block_cleaner.py         # Step 2b：去页眉页脚、单栏纵向乱序校正、跨页表合并、多子图并集框合并
+│   ├── page_text_index.py       # Step 3a-1：原 PDF 每页紧凑文字索引与公式/HTML 保护掩码视图
+│   ├── diff_calibrator.py       # Step 3a-2：k-gram 定位窗口、局部 Diff 安全补洞与跨页双向续接
+│   ├── symbol_calibrator.py     # Step 3a-3：数字/缩写 OCR 单字校准、千分位标点、希腊字母与表格分派
+│   ├── figure_cropper.py        # Step 3b：原排版整图与内嵌图片表裁切 + 多模态请求体积预算编码
+│   └── service.py               # 解析门面服务（按 PDF SHA-256 去重加锁、缓存复用与本地重处理）
+│
+├── review/                      # 【Step 4~6：标准计分、图文初审、输出校验与事实核验】
+│   ├── standards.py             # 论文元数据校验、六维度加权计分、等级与答辩建议确定性计算
+│   ├── llm_client.py            # DeepSeek 模型目录、上下文窗口检查、图文消息编码与 HTTP 客户端
+│   ├── prompts.py               # 集中管理全部提示词（初审纯文本/图文、纠错后缀、事实核验、综合评议）
+│   ├── validator.py             # 六维度结构校验、证据原文对齐校验与综合评议全覆盖校验
+│   └── fact_verifier.py         # Step 5：原 PDF 整页截图事实核验 Agent（剔除客观误判并重算建议）
+│
+└── reporting/                   # 【Step 7：报告生成】
+    └── pdf_report.py            # ReportLab 中文排版 PDF 评审报告生成器
+```
+
+---
+
+## 接口说明
+
+服务提供三个业务接口，均返回 JSON。默认地址为 `http://127.0.0.1:8080`，远程调用时替换为实际部署地址。在线文档：`/docs`；接口定义：`/openapi.json`。
+
+调用顺序：**提交论文 → 保存 `task_id` → 轮询状态 → 成功后读取 PDF 报告路径**。需要展示实时过程时调用日志接口。建议每 3–5 秒查询一次，`done=true` 时停止轮询，并根据 `status` 区分成功或失败。
 
 公共请求头：
 
@@ -17,7 +130,7 @@ FastAPI 服务：调用方提交论文 PDF 地址 → 下载 → MinerU 解析�
 | `Content-Type: application/json` | POST 请求需要 | 请求体使用 JSON |
 | `X-API-Key` | 服务端配置了 `API_KEY` 时需要 | 值必须等于服务端配置的接口密钥；未配置鉴权时可省略 |
 
-以下 curl 示例以未启用鉴权为例。启用后，三个请求都添加 `-H 'X-API-Key: 你的接口密钥'`。
+以下 curl 示例以未启用鉴权为例。启用后，三个请求均需添加 `-H 'X-API-Key: 你的接口密钥'`。
 
 ### 1. 新建评审 `POST /api/reviews`
 
@@ -29,7 +142,7 @@ FastAPI 服务：调用方提交论文 PDF 地址 → 下载 → MinerU 解析�
 | --- | --- | --- | --- |
 | `paper_url` | string | 是 | 服务端可直接下载的 PDF HTTP/HTTPS 地址，不是本地文件路径或网页预览链接。默认文件上限 200 MiB（可由 `MAX_DOWNLOAD_BYTES` 调整）。内网/本机地址默认禁止，测试时需服务端设置 `ALLOW_PRIVATE_URLS=true` |
 | `metadata` | object | 是 | 论文背景信息，决定学位要求、学科要求和评分权重，字段见下表 |
-| `model` | string 或 null | 否 | `deepseek-flash` 或 `deepseek-v4-pro`；省略、null 或空字符串时使用服务端 `REVIEW_MODEL`，其默认值为 `deepseek-flash` |
+| `model` | string 或 null | 否 | `deepseek-flash`（默认，支持图文多模态）或 `deepseek-v4-pro`（纯文本）；省略、null 或空字符串时使用服务端 `REVIEW_MODEL` |
 
 `metadata` 字段均为字符串：
 
@@ -42,7 +155,7 @@ FastAPI 服务：调用方提交论文 PDF 地址 → 下载 → MinerU 解析�
 | `major` | 是 | 专业名称，最多 120 字符；例如“电子信息”。匹配目录时自动补充专业代码，目录外的名称也可以提交 |
 | `completion_month` | 是 | 论文完成年月，格式 `YYYY-MM`，年份范围 1900–2099，且不能晚于北京时间当前月份 |
 
-调用示例（将论文地址替换为实际可下载地址）：
+调用示例：
 
 ```bash
 curl -X POST 'http://127.0.0.1:8080/api/reviews' \
@@ -71,27 +184,13 @@ curl -X POST 'http://127.0.0.1:8080/api/reviews' \
 }
 ```
 
-| 返回字段 | 类型 | 含义 |
-| --- | --- | --- |
-| `task_id` | string | 服务端生成的唯一任务 ID，用于后续状态和日志查询 |
-| `status` | string | 返回时的任务状态，新任务通常为 `queued`（排队中） |
-| `queue_position` | integer 或 null | 排队位置，1 表示下一个待领取；不在排队状态时为 null |
-
-202 仅表示任务被接受。下载地址不可达、PDF 无效、解析失败、模型调用失败或报告生成失败等执行阶段错误，需通过状态接口查看。
-
 ### 2. 查询状态与报告路径 `GET /api/reviews/{task_id}`
-
-| 参数 | 位置 | 类型 | 必填 | 含义 |
-| --- | --- | --- | --- | --- |
-| `task_id` | URL 路径 | string | 是 | 新建接口返回的任务 ID |
-
-无请求体、无查询参数。调用示例：
 
 ```bash
 curl 'http://127.0.0.1:8080/api/reviews/c2a19028-c215-47d4-9326-a59fc195768b'
 ```
 
-成功查询返回 **HTTP 200**，只返回以下五个字段。任务完成示例：
+成功查询返回 **HTTP 200**，固定返回以下五个字段：
 
 ```json
 {
@@ -111,158 +210,91 @@ curl 'http://127.0.0.1:8080/api/reviews/c2a19028-c215-47d4-9326-a59fc195768b'
 | `report_path` | string 或 null | 成功且 PDF 文件存在时返回服务器绝对路径；尚未成功或文件不存在时为 null |
 | `error` | string 或 null | 失败原因；正常情况下为 null |
 
-普通调用方只需轮询本接口。进度、排队位置、耗时和预计剩余时间统一从接口3获取；本接口不返回论文背景、模型信息、创建时间或执行次数。
-
-接口不返回完整评审 JSON 或 PDF 文件内容。`report_path` **是服务器/容器内部文件路径，不是 HTTP 下载链接**；调用方需通过共享存储、挂载卷或自己的文件分发服务读取它。目前没有报告下载接口。
-
-任务失败时，本查询接口仍返回 HTTP 200，此时 `status="failed"`、`done=true`、`report_path=null`，具体原因在 `error` 中。请勿将“HTTP 200”当作“评审成功”。
+> `report_path` 是服务器/容器内部文件系统路径，不是 HTTP 下载链接；调用方需通过共享存储、挂载卷或自有文件分发服务读取。任务执行失败时查询接口仍返回 HTTP 200，此时 `status="failed"`、`error` 包含具体原因。
 
 ### 3. 查询进度与全部日志 `GET /api/reviews/{task_id}/logs`
-
-| 参数 | 位置 | 类型 | 必填 | 含义 |
-| --- | --- | --- | --- | --- |
-| `task_id` | URL 路径 | string | 是 | 新建接口返回的任务 ID |
-
-无请求体、无查询参数。每次返回该任务的全部日志，按日志 ID 升序排列；轮询展示时替换旧列表，或按 `id` 去重，避免重复追加。
 
 ```bash
 curl 'http://127.0.0.1:8080/api/reviews/c2a19028-c215-47d4-9326-a59fc195768b/logs'
 ```
 
-成功查询返回 **HTTP 200**，示例：
-
-```json
-{
-  "task_id": "c2a19028-c215-47d4-9326-a59fc195768b",
-  "status": "running",
-  "stage": "parsing",
-  "message": "MinerU 正在解析：已完成 12 / 40 页",
-  "progress": 22,
-  "queue_position": null,
-  "elapsed_seconds": 60,
-  "eta_seconds": 680,
-  "items": [
-    {
-      "id": 1,
-      "created_at": "2026-11-12T10:00:00.000+00:00",
-      "stage": "queued",
-      "level": "info",
-      "progress": 0,
-      "message": "已加入评审队列"
-    },
-    {
-      "id": 5,
-      "created_at": "2026-11-12T10:01:00.000+00:00",
-      "stage": "parsing",
-      "level": "info",
-      "progress": 22,
-      "message": "MinerU 正在解析：已完成 12 / 40 页"
-    }
-  ]
-}
-```
+成功查询返回 **HTTP 200**：
 
 | 返回字段 | 类型 | 含义 |
 | --- | --- | --- |
 | `task_id` | string | 任务 ID |
 | `status` | string | 当前任务状态，取值同状态接口 |
-| `stage` | string | 当前阶段：`queued` 排队、`downloading` 下载、`parsing` 解析、`reviewing` 详细评审、`synthesizing` 综合评议及生成PDF、`completed` 完成；失败时保留失败所在阶段 |
-| `message` | string | 当前处理说明，例如“正在生成 PDF 评审报告” |
-| `progress` | integer | 当前总进度，0–100；成功时为100。模型阶段按耗时估算，不代表真实 Token 完成比例 |
-| `queue_position` | integer 或 null | 排队位置，1表示下一个待领取；不在排队时为 null |
-| `elapsed_seconds` | integer 或 null | 从首次开始执行起的耗时（秒），结束后固定；未开始为 null，不包含首次排队时间 |
-| `eta_seconds` | integer 或 null | 预计剩余秒数，仅执行中可用；排队、结束或无法估算时为 null，不是完成时间保证 |
-| `items` | array | 全部日志，无日志时为空数组 |
-| `items[].id` | integer | 日志唯一 ID，可用于去重；不同任务共用自增序列，单个任务的 ID 不保证连续 |
-| `items[].created_at` | string | 日志时间，带时区的 ISO 8601 格式 |
-| `items[].stage` | string 或 null | 记录时的阶段；某些恢复日志可能为 null |
-| `items[].level` | string | `info` 普通信息、`warning` 警告、`error` 错误、`success` 成功完成 |
-| `items[].progress` | integer 或 null | 记录时的进度，部分日志为 null；与顶层实时进度可能不同 |
-| `items[].message` | string | 日志内容，如下载进度、解析页数、重试原因或丢弃不合格意见的说明 |
-
-`warning` 不代表整个任务失败，可能只是自动重试、模型纠错、丢弃单条意见或中断后重新排队。最终成败以状态接口的 `status` 为准。
+| `stage` | string | 当前阶段：`queued` 排队、`downloading` 下载、`parsing` 解析与原稿校准、`reviewing` 六维度详细评审、`verifying` 原 PDF 截图事实核验、`synthesizing` 综合评议及生成 PDF、`completed` 完成；失败时保留失败所在阶段 |
+| `message` | string | 当前处理说明 |
+| `progress` | integer | 当前总进度 `0–100`；成功时为 `100` |
+| `queue_position` | integer 或 null | 排队位置，`1` 表示下一个待领取；不在排队时为 null |
+| `elapsed_seconds` | integer 或 null | 从首次开始执行起的累计秒数 |
+| `eta_seconds` | integer 或 null | 预计剩余秒数（仅运行中提供参考） |
+| `items` | array | 按日志 ID 升序排列的全部事件日志（含 `id`、`created_at`、`stage`、`level`、`progress`、`message`） |
 
 ### 接口错误处理
 
 | HTTP 状态码 | 含义 |
 | --- | --- |
-| `400` | 新建参数业务校验失败，例如学位/学科组合无效、年月不合法、不支持的模型，或服务端未配置 DeepSeek 密钥 |
-| `401` | 服务端已启用鉴权，但 `X-API-Key` 缺失或错误 |
+| `400` | 新建参数业务校验失败（学位/学科组合无效、年月不合法、不支持的模型，或未配置 DeepSeek 密钥） |
+| `401` | 已启用鉴权但 `X-API-Key` 缺失或错误 |
 | `404` | 查询的任务不存在 |
-| `422` | 请求参数结构或类型错误，例如缺少 `paper_url`、URL 不是 HTTP/HTTPS |
-| `503` | 新建任务时队列已满，或服务端未配置 MinerU Token |
+| `422` | 请求参数结构或类型错误（如缺少 `paper_url`、URL 非 HTTP/HTTPS） |
+| `503` | 任务队列已满，或服务端未配置 `MINERU_TOKEN` |
 
-普通错误响应示例：
+---
 
-```json
-{"detail": "任务不存在"}
-```
+## 并发与容错机制
 
-422 的 `detail` 为校验错误数组，包含字段位置和错误说明。以上 HTTP 错误与后台评审失败不同：任务已接受后的执行错误通过状态接口的 `error` 返回。
+- **入队限流解耦**：`POST /api/reviews` 只做参数校验与 SQLite 入队；后台固定启动 `MAX_WORKERS` 个线程循环消费，任何时刻同时在跑的任务不超过 `MAX_WORKERS` 个。
+- **原子领单与围栏**：领单采用 `BEGIN IMMEDIATE` 事务；状态更新携带 `worker_id` 乐观锁围栏，杜绝重复执行与双写冲突。
+- **断点检查点续跑**：运行中的任务定期刷新心跳；容器崩溃或服务重启后，超时任务自动回队并跳过已完成的下载、解析、初审或事实核验阶段。
+- **相同论文零重复解析**：按 PDF 内容 `SHA-256` 哈希加锁缓存，相同 PDF 仅调用一次 MinerU 与本地校准裁图。
+- **必须单进程运行**：请使用 `python -m app` 启动，勿加 `uvicorn --workers N`。
 
-## 并发设计
+---
 
-```text
-            POST /api/reviews（可同时来 1000 个）
-                        │  只校验参数 + 插入一条 queued 记录，毫秒级返回
-                        ▼
-        ┌──────── SQLite tasks 表（任务队列）────────┐
-        │  queued  queued  queued  queued  ……       │
-        └───────────────────────────────────────────┘
-             │ 按提交顺序领取（BEGIN IMMEDIATE 原子操作）
-   ┌─────────┼─────────┬─────────┐
-Worker-0  Worker-1  Worker-2  Worker-3      ← 固定 MAX_WORKERS 个线程
-   │         │         │         │            每个线程同一时刻只跑一个任务：
-   ▼         ▼         ▼         ▼            下载 → MinerU → DeepSeek 评审 → 综合评议
-```
+## 数据目录结构
 
-- **入队**：新建接口只做参数校验并插入一条 `queued` 记录，1000 个请求同时到达也只是 1000 条排队记录。
-- **限流**：启动时创建 `MAX_WORKERS` 个固定线程（默认 4）。每个线程循环“领取一个任务 → 执行完 → 再领取下一个”，所以任何时刻最多 `MAX_WORKERS` 个任务在下载、解析或调用 DeepSeek，其余在数据库中按先后顺序排队。
-- **不会重复领取**：领取任务的“查询 + 改为 running”在一个 `BEGIN IMMEDIATE` 事务里完成，多个线程同时领取也拿不到同一个任务。
-- **队列上限**：排队数超过 `MAX_QUEUE_SIZE` 时返回 503。
-- **中断恢复**：运行中的任务每 `HEARTBEAT_SECONDS` 写一次心跳；进程崩溃后，心跳超过 `STALE_TASK_SECONDS` 的任务自动重新排队，并从检查点继续（已下载、已解析、已完成的六维度评审都不会重做）。正常停止时立即放回队列。
-- **相同 PDF 只解析一次**：按 SHA-256 识别，后续任务直接复用解析结果。
-- **自动重试**：MinerU 或 DeepSeek 临时故障（429 / 5xx / 网络错误）退避重试；模型输出未通过结构校验时把错误回传给模型纠正一次。
-
-**必须单进程运行**（`python -m app`，不要用 `uvicorn --workers N`，否则每个进程各有一组 Worker，并发会成倍增加）。`MAX_WORKERS` 按 DeepSeek 和 MinerU 的并发限额来定。
-
-## 数据目录
-
-所有数据在 `DATA_DIR`（默认 `/app/data`），部署时必须挂载持久卷：
+所有持久化数据位于 `DATA_DIR`（默认 `/app/data`），容器部署时必须挂载持久卷：
 
 ```text
 /app/data/
-├── api.sqlite3                 任务表与进度日志
+├── api.sqlite3                   # 任务队列与进度事件日志库（WAL 模式）
 ├── tasks/<task_id>/
-│   ├── source.pdf              下载的论文
-│   ├── model/*.prompt.txt      每次模型调用的完整提示词（审计用）
-│   ├── model/*.result.json     模型原始输出
-│   ├── report.pdf              PDF 评审报告
-│   └── result.json             最终评审结果
-└── parses/<pdf sha256>/
-    ├── paper.md                MinerU 解析出的论文 Markdown
-    ├── blocks.json             评审使用的文本块（id、页码、坐标）
-    ├── mineru/                 MinerU 原始解压内容（含图片）
-    └── mineru.zip
+│   ├── source.pdf                # 下载的原版论文 PDF
+│   ├── model/*.prompt.txt        # 每次大模型调用的可读提示词审计文本
+│   ├── model/*.result.json       # 大模型原始 JSON 响应
+│   ├── model/verifier.json       # 出报告前原 PDF 截图事实核验明细与丢弃记录
+│   ├── report.pdf                # 最终交付的中文排版 PDF 评审报告
+│   └── result.json               # 最终汇总的结构化评审结果
+└── parses/<pdf_sha256>/
+    ├── paper.md                  # MinerU 导出的论文 Markdown
+    ├── blocks.json               # 经清洗、原 PDF 校准并关联整图路径的文本块
+    ├── figures/*.jpg             # 从原版 PDF 按并集坐标裁切的原排版完整图表与图片表
+    ├── mineru/                   # MinerU 原始解压目录
+    └── mineru.zip                # MinerU 原始返回压缩包
 ```
 
-## 运行
+---
 
-本地：
+## 本地运行与测试
+
+本地启动：
 
 ```bash
 uv sync
-cp .env.example .env   # 至少填写 MINERU_TOKEN 和 DEEPSEEK_API_KEY
-uv run python -m app   # http://localhost:8080/docs
+cp .env.example .env   # 填写 MINERU_TOKEN 与 DEEPSEEK_API_KEY
+uv run python -m app   # 访问 http://localhost:8080/docs
 ```
 
-测试（不会调用真实的 MinerU 或模型服务）：
+运行全量单元测试（纯本地 Mock，不消耗真实 MinerU 或大模型额度）：
 
 ```bash
-uv run pytest
+uv run pytest -v
 ```
 
-Docker：
+Docker 部署：
 
 ```bash
 docker build -t lwss-aireview-server .
@@ -270,17 +302,13 @@ docker run -d --name lwss-aireview-server --restart unless-stopped \
   -p 8080:8080 -v /data/aireview:/app/data --env-file .env lwss-aireview-server
 ```
 
-部署到 K8s 时注意：`manifests/app.yaml` 的探针使用 `/actuator/health`，本服务目前没有健康检查接口，部署前需要把探针改为 TCP 检查（端口 8080），或加回健康检查接口；同时给 `/app/data` 挂载持久卷、保持 `replicas: 1`。
+> 部署至 Kubernetes 时请注意：`manifests/app.yaml` 默认探针路径为 `/actuator/health`，本服务严格只暴露三个评审接口，上线前请将探针改为 TCP `8080` 端口检查，挂载 `/app/data` 持久卷并保持 `replicas: 1`。
 
-## 评审规则同步
+## 评审标准同步
 
-评审标准、提示词或学科目录在原 WenhengReview 项目中修改后，重新导出并运行测试：
+当上游 `WenhengReview` 项目调整评审细则、默认提示词或学科专业目录时，执行导出脚本并回归测试：
 
 ```bash
 node scripts/export_standard.mjs /path/to/WenhengReview
-uv run pytest
+uv run pytest -v
 ```
-
-## 单条意见容错
-
-单条意见未通过字段、证据或状态校验时，丢弃该条并继续评审；评分分项的无效/重复引用会被清理，分项评分保留。处理记录写入任务日志、结果 JSON 的 `validation_warnings` 和 PDF 报告。综合评议及修改清单只基于保留的意见生成。维度缺失、分数越界、专项审查错误等仍触发纠错/失败。

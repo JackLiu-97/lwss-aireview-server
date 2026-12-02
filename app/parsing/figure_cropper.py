@@ -1,11 +1,10 @@
-"""原 PDF 整图裁切与多模态图片预算管理。
+"""Step 3b · 原版 PDF 原排版整图裁切与多模态请求体积预算编码模块。
 
-核心思路：
-- MinerU 解析结果中，一张多子图（如含 (a)(b)(c)(d) 的“图 3-14”）在 normalize_blocks 阶段已经按同页连续子图
-  合并成单个文本块，并记录了并集坐标框 bbox（0~1000 归一化坐标）；
-- 本模块使用 pypdfium2 直接从原版 PDF 对应页按并集 bbox 一次性裁切出“原排版整图”（保留共享图例、色标与子图标号），
-  同时对内嵌图片的异常表格（如含“[图片]”或“可能为内嵌图片”）也一并裁出原表截图；
-- 内置体积/数量预算控制，自动压缩超大请求体，保证始终低于模型接口的请求体积与张数上限。
+设计用意：
+- 在 `block_cleaner.normalize_blocks` 中，同一页内连续的多子图已被合并为单个图表块并记录了外接并集 `bbox`；
+- 本模块直接从原版 PDF 对应页按该并集 `bbox` 一次性裁出“完整原排版大图”（完整保留共享图例、色标轴与子图标号），
+  并对带有内嵌图片提示的特殊表格同步裁出原表图像，保存至 `parses/<sha>/figures/`；
+- 在送入多模态大模型前，`prepare_block_figure_urls` 按图表重要度优先级与总 MB 上限阶梯压缩编码，防止超大论文请求体超限。
 """
 import base64
 import io
@@ -14,20 +13,22 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .models import PDFIUM_LOCK
+from ..common.pdf_engine import PDFIUM_LOCK
+from .constants import EMBEDDED_IMAGE_TABLE_NOTE
 
 log = logging.getLogger('review.figures')
 
-# 裁切并集框时的外扩边距（0~1000 归一化坐标），避免切掉贴边的坐标轴刻度或子图标号，同时避免半截切入下方主图题。
+# 归一化坐标（0~1000）裁切外扩安全边距：留出贴边的坐标轴刻度，同时避免切入下方正文段落。
 _PAD_X = 10
 _PAD_TOP = 10
 _PAD_BOTTOM = 12
-# 单张整图最长边像素上限（兼顾清晰度与体积；DeepSeek Flash 也会自动缩放至约 1300px 基准）。
+
+# 单张裁切整图的最长边像素上限（兼顾文字清晰度与传输体积）。
 _MAX_IMAGE_EDGE = 1400
 
 
 def _block_needs_figure(block: Dict[str, Any]) -> bool:
-    """判断一个清洗后的文本块是否需要从原 PDF 裁切整图。"""
+    """判断清洗后的文本块是否需要从原 PDF 裁切附带图片。"""
     if not block.get('bbox') or not block.get('page'):
         return False
     btype = block.get('type')
@@ -35,23 +36,24 @@ def _block_needs_figure(block: Dict[str, Any]) -> bool:
         return True
     if btype == 'table':
         txt = block.get('text') or ''
-        # 仅对“内嵌图片/抽空单元格”的异常表格截图，普通完整 HTML 表格无需额外截图片。
-        if '可能为内嵌图片' in txt or '[图片]' in txt or '<img' in txt.lower():
+        # 仅对单元格含内嵌图片导致文字被抽空的特殊表格补截原表图，常规 HTML 数值表无需重复截图。
+        if EMBEDDED_IMAGE_TABLE_NOTE in txt or '可能为内嵌图片' in txt or '[图片]' in txt or '<img' in txt.lower():
             return True
     return False
 
 
 def _crop_box_from_pil(page_img, bbox: List[float], max_edge: int = _MAX_IMAGE_EDGE):
-    """按 0~1000 归一化 bbox 从已渲染的 PIL 整页图像中裁出原排版区域，并限制最大边长。"""
+    """按 0~1000 归一化坐标从整页 PIL 图像中裁切目标区域并限制最长边像素。"""
     from PIL import Image
 
-    w, h = page_img.size
-    x0 = max(0, int((bbox[0] - _PAD_X) / 1000.0 * w))
-    y0 = max(0, int((bbox[1] - _PAD_TOP) / 1000.0 * h))
-    x1 = min(w, int((bbox[2] + _PAD_X) / 1000.0 * w))
-    y1 = min(h, int((bbox[3] + _PAD_BOTTOM) / 1000.0 * h))
+    width, height = page_img.size
+    x0 = max(0, int((bbox[0] - _PAD_X) / 1000.0 * width))
+    y0 = max(0, int((bbox[1] - _PAD_TOP) / 1000.0 * height))
+    x1 = min(width, int((bbox[2] + _PAD_X) / 1000.0 * width))
+    y1 = min(height, int((bbox[3] + _PAD_BOTTOM) / 1000.0 * height))
     if x1 - x0 < 16 or y1 - y0 < 16:
         return None
+
     crop = page_img.crop((x0, y0, x1, y1))
     if crop.mode != 'RGB':
         crop = crop.convert('RGB')
@@ -69,7 +71,7 @@ def extract_whole_figures(
     parse_dir: Path,
     dpi: int = 130,
 ) -> List[Dict[str, Any]]:
-    """按页批量从原 PDF 裁切所有整图与图片表格，保存到 parse_dir/figures/，并返回附加 figure_path 的新 blocks。"""
+    """按页批量从原 PDF 裁切整图与内嵌图片表存入 `parse_dir/figures/`，返回补充了 `figure_path` 字段的新列表。"""
     if not pdf_path or not pdf_path.is_file():
         return blocks
     try:
@@ -78,9 +80,9 @@ def extract_whole_figures(
         return blocks
 
     by_page: Dict[int, List[int]] = defaultdict(list)
-    for idx, b in enumerate(blocks):
-        if _block_needs_figure(b):
-            by_page[int(b['page'])].append(idx)
+    for idx, block in enumerate(blocks):
+        if _block_needs_figure(block):
+            by_page[int(block['page'])].append(idx)
     if not by_page:
         return blocks
 
@@ -109,16 +111,15 @@ def extract_whole_figures(
                         if crop is None:
                             continue
                         rel = f"figures/{b['id']}_p{page_num}.jpg"
-                        out_file = parse_dir / rel
-                        crop.save(out_file, format='JPEG', quality=84, optimize=True)
+                        crop.save(parse_dir / rel, format='JPEG', quality=84, optimize=True)
                         b['figure_path'] = rel
                         saved += 1
                 finally:
                     if bitmap is not None:
                         bitmap.close()
                     page.close()
-        except Exception as e:  # noqa: BLE001
-            log.warning('原 PDF 整图裁切异常（%s），将保留已成功裁切的 %d 张图：%s', pdf_path.name, saved, e)
+        except Exception as exc:  # noqa: BLE001
+            log.warning('原 PDF 整图裁切异常（%s），保留已裁切的 %d 张图：%s', pdf_path.name, saved, exc)
         finally:
             if doc is not None:
                 doc.close()
@@ -129,24 +130,22 @@ def extract_whole_figures(
 
 
 def _select_figure_blocks(blocks: List[Dict[str, Any]], parse_dir: Path, max_images: int) -> List[Tuple[str, Path]]:
-    """按优先级选出不超过 max_images 的整图列表（保持原文出现顺序）。"""
-    available: List[Tuple[int, str, Path, int]] = []  # (order, bid, path, priority)
-    for idx, b in enumerate(blocks):
-        rel = b.get('figure_path')
+    """在不超过 `max_images` 上限的前提下按重要度挑选图片（优先内嵌图片表与统计图，超限时均匀抽样普通图片）。"""
+    available: List[Tuple[int, str, Path, int]] = []
+    for idx, block in enumerate(blocks):
+        rel = block.get('figure_path')
         if not rel:
             continue
-        p = parse_dir / rel
-        if not p.is_file():
+        path = parse_dir / rel
+        if not path.is_file():
             continue
-        btype = b.get('type')
-        # 优先级：0 = 内嵌图片表格（最关键），1 = 统计图表 chart，2 = 普通图片 image
-        prio = 0 if btype == 'table' else (1 if btype == 'chart' else 2)
-        available.append((idx, b['id'], p, prio))
+        btype = block.get('type')
+        priority = 0 if btype == 'table' else (1 if btype == 'chart' else 2)
+        available.append((idx, block['id'], path, priority))
 
     if len(available) <= max_images:
         return [(bid, p) for _, bid, p, _ in available]
 
-    # 超出张数上限时优先保表格与统计图表，剩余额度按文档位置均匀抽样普通图片。
     selected_indices = set()
     for prio_level in (0, 1, 2):
         tier = [item for item in available if item[3] == prio_level]
@@ -163,11 +162,12 @@ def _select_figure_blocks(blocks: List[Dict[str, Any]], parse_dir: Path, max_ima
 
 
 def _encode_jpeg_with_cap(path: Path, max_edge: Optional[int], quality: int) -> str:
-    """读取图片（必要时降采样压缩）并编码为 data:image/jpeg;base64,...。"""
+    """读取本地 JPEG（必要时按给定边长与质量重采样压缩），编码为标准 Base64 Data URL。"""
     if max_edge is None:
         raw = path.read_bytes()
     else:
         from PIL import Image
+
         with Image.open(path) as img:
             if img.mode != 'RGB':
                 img = img.convert('RGB')
@@ -189,7 +189,7 @@ def prepare_block_figure_urls(
     max_images: int = 180,
     max_total_mb: float = 30.0,
 ) -> Dict[str, Dict[str, Any]]:
-    """把整图编码为 Base64 Data URL 映射（block_id -> {'url', 'rel_path', 'bytes'}），并严格控制总体积。"""
+    """将文本块关联的整图编码为受体积预算约束的映射：`block_id -> {'url', 'rel_path', 'bytes'}`。"""
     if not parse_dir or max_images <= 0:
         return {}
     chosen = _select_figure_blocks(blocks, parse_dir, max_images)
@@ -197,12 +197,11 @@ def prepare_block_figure_urls(
         return {}
 
     budget_bytes = int(max_total_mb * 1024 * 1024)
-    # 估算当前原图 Base64 总大小，若不超限直接零重压缩读取；超限则逐档轻量压缩。
     raw_total = sum(p.stat().st_size for _, p in chosen)
     est_b64 = int(raw_total * 1.35)
-    tiers: List[Tuple[Optional[int], int]] = [(None, 84)] if est_b64 <= budget_bytes else [
-        (1024, 72), (800, 62), (640, 52),
-    ]
+    tiers: List[Tuple[Optional[int], int]] = (
+        [(None, 84)] if est_b64 <= budget_bytes else [(1024, 72), (800, 62), (640, 52)]
+    )
 
     result: Dict[str, Dict[str, Any]] = {}
     for max_edge, quality in tiers:
@@ -221,5 +220,4 @@ def prepare_block_figure_urls(
             }
         if total_b64 <= budget_bytes:
             break
-
     return result

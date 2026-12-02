@@ -1,7 +1,7 @@
 [project]
 name = "lwss-aireview-server"
 version = "1.0.0"
-description = "论文 AI 评审服务（FastAPI）：论文地址 → MinerU 解析 → 六维度评审 + 专项审查 + 综合评议"
+description = "论文 AI 评审服务（FastAPI）：论文地址 → MinerU 解析与原 PDF 校准 → 多模态六维度初审 + 原 PDF 截图事实核验 + 综合评议 → 生成 PDF 报告"
 requires-python = ">=3.10"
 dependencies = [
   "fastapi==0.115.6",
@@ -11,6 +11,7 @@ dependencies = [
   "pydantic-settings==2.7.1",
   "reportlab==4.4.10",
   "pypdfium2>=5.15.2",
+  "pillow>=11.0.0",
 ]
 
 [dependency-groups]

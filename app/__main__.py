@@ -1,7 +1,8 @@
-"""启动入口：python -m app
+"""服务单进程启动入口：`python -m app`。
 
-必须单进程运行：并发由 MAX_WORKERS 个 Worker 线程控制，不要用 uvicorn --workers 开多个进程
-（多个进程会各自启动一组 Worker，实际并发数会成倍增加）。
+部署约束：
+- 必须以单进程模式运行，实际任务并发数统一由配置项 `MAX_WORKERS` 控制的后台线程池决定；
+- 请勿添加 `uvicorn --workers N` 多进程参数，否则每个子进程会各自拉起一组 Worker 线程池导致并发成倍放大。
 """
 import uvicorn
 
